@@ -144,7 +144,53 @@ ZERO_AUDIT_SINK_TOKEN=...
 
 Failed batches are retried five times, then dropped. The sink starts after the newest event: load history with `config audit-export --since`. The log keeps the newest 50,000 events.
 
-Splunk HEC is not supported.
+That single sink is best effort. For Splunk HEC, Microsoft Sentinel, Datadog, Elastic or several destinations at once, use the durable push below. Red-team findings can also go to HEC directly with `redteam report --splunk-hec-url-env` (see [Findings in SonarQube or Splunk](/ai-security/#red-team-findings-in-sonarqube-or-splunk)).
+
+#### Durable push to several SIEMs
+
+With `siem-push`, a server can deliver the audit log to up to 16 sinks without losing events. Name a JSON file in the server's environment (repository files and the database cannot set it):
+
+```bash
+ZERO_SIEM_CONFIG=/etc/0security/siem.json
+```
+
+```json
+{
+  "sinks": [
+    { "name": "splunk", "type": "splunk-hec", "url": "https://splunk.example.com:8088", "tokenEnv": "SPLUNK_HEC_TOKEN", "index": "security" },
+    { "name": "sentinel", "type": "sentinel", "endpoint": "https://my-dce.westeurope-1.ingest.monitor.azure.com",
+      "dcrId": "dcr-0123456789abcdef", "stream": "Custom-ZeroAudit_CL", "tenantId": "<tenant>", "clientId": "<app id>", "clientSecretEnv": "SENTINEL_SECRET" },
+    { "name": "datadog", "type": "datadog", "site": "datadoghq.eu", "apiKeyEnv": "DD_API_KEY", "tags": "env:prod" },
+    { "name": "elastic", "type": "elastic", "url": "https://es.example.com:9200", "index": "logs-0security.audit-default", "apiKeyEnv": "ES_API_KEY",
+      "tls": { "caFile": "/etc/0security/es-ca.pem", "certFile": "/etc/0security/client.pem", "keyFile": "/etc/0security/client.key" } },
+    { "name": "denials", "type": "webhook", "url": "https://hooks.example.com/0security", "format": "ndjson",
+      "hmacSecretEnv": "HOOK_SECRET", "route": { "actions": ["access", "auth"], "outcomes": ["denied"] } }
+  ]
+}
+```
+
+- Secrets are never written in the file. Name the environment variable that holds each one (`tokenEnv`, `apiKeyEnv`, `clientSecretEnv`, `hmacSecretEnv`) or a file (`tokenFile` and so on). An inline secret is refused.
+- `tls` adds a CA and a client certificate (mTLS) per sink. Plain `http://` works only for this machine.
+- `route` limits a sink to actions (exact or a dotted prefix) and outcomes. Without it a sink gets every event.
+- Splunk HEC gets one event per line at `/services/collector/event` with `Authorization: Splunk <token>`. Sentinel signs in with the app's client secret and posts to the Logs Ingestion API (columns `TimeGenerated`, `EventId`, `Seq`, `Actor`, `Action`, `Subject`, `Outcome`, `Detail`, `ChainHash`, `ChainPrevHash`, `Computer`, `Schema`). Datadog gets log items with `DD-API-KEY`. Elastic gets `_bulk` `create` requests in ECS, keyed by `eventId`, so a re-sent event is not stored twice. A webhook gets NDJSON, a JSON batch or CEF lines, with an optional bearer token and an `X-0security-Signature: sha256=<HMAC of timestamp.body>`.
+- Optional top-level settings: `batchSize` (200), `intervalMs` (2000), `maxQueued` (1,000,000), `downAfterAttempts` (5), `alertAfterSeconds` (900), `timeoutSeconds` (15), `maxRetryDelaySeconds` (300).
+
+Events are copied into a queue in the server database before they are sent, so a restart, a collector outage or the log's own rotation loses nothing. Each sink keeps its own place and moves it only after the collector accepts a batch; failed batches are retried with growing delays, for as long as needed. Delivery is at least once: a batch cut off by a crash is sent again, so deduplicate on `eventId`. Only when the queue reaches `maxQueued` are the oldest waiting events dropped, and the count is shown. A sink starts after the newest event. To send history again:
+
+```bash
+0security config siem-backfill --from 1              # every sink, everything still in the log
+0security config siem-backfill --from 4200 --sink splunk
+```
+
+Every event carries its `chainHash` and `chainPrevHash` from the audit chain, and every batch carries a header that a SIEM can check:
+
+```text
+x-0security-audit-chain: v=1; sink=splunk; first=4200; last=4399; count=200; prev=<hash>; head=<hash>; linked=true; digest=<sha256 of the eventIds>
+```
+
+A batch's `prev` equals the `head` of the batch before it when nothing in between went missing. With a `route`, `linked` is false because filtered events leave gaps; the `seq` numbers show which.
+
+Health is at `GET /api/console/siem-health` (it needs `audit.read`; 404 when the push is off) and as a card above the audit log in the console: per sink the state (`ok`, `retrying`, `down`, `paused`), events and seconds behind, the last delivered id and time, failures, drops and the last error. When a sink goes down, and when it recovers, the server prints a line to its log. Without the license, or past the 30 days of grace, the push pauses and keeps its place, and the server keeps running.
 
 ### Check the audit log for tampering
 
@@ -274,9 +320,9 @@ The role is `viewer` or `editor`. Everyone your provider lets through this clien
 
 ### Roles
 
-Without a license: owner (settings, adds teammates), editor (runs threads, triages findings), viewer (reads). With `rbac`, a role is a set of permissions and two more exist: **triager** (read and triage, cannot run threads) and **auditor** (read findings and the audit log).
+Without a license: owner (settings, adds teammates), editor (runs threads, triages findings), viewer (reads). With `rbac`, a role is a set of permissions and three more exist: **triager** (read and triage, cannot run threads), **auditor** (read findings and the audit log) and **scanner** (start red-team jobs and model scans, upload runs and read results; meant for [service accounts](#service-accounts-for-ci)).
 
-Permissions: `workspace.read`, `findings.read`, `findings.triage`, `threads.run`, `settings.write`, `audit.read`, `users.manage`, `prompts.read`, `prompts.write` (the table per role is on [Single sign-on](/sso/#roles-and-permissions)). In custom roles, `workspace.read` includes `prompts.read` and `threads.run` includes `prompts.write`. Every API route needs exactly one; a route with no rule is refused for everyone, including the owner.
+Permissions: `workspace.read`, `findings.read`, `findings.triage`, `threads.run`, `settings.write`, `redteam.run`, `runs.upload`, `audit.read`, `users.manage`, `prompts.read`, `prompts.write` (the table per role is on [Single sign-on](/sso/#roles-and-permissions)). Every API route needs exactly one; a route with no rule is refused for everyone, including the owner. `redteam.run` starts and cancels red-team jobs and starts model scans; `runs.upload` stores a run made elsewhere. A custom role with `settings.write` gets both, as before they existed. In custom roles, `workspace.read` includes `prompts.read` and `threads.run` includes `prompts.write`. A custom role can no longer be called `scanner`.
 
 Owners change a role on the Members page, or:
 
@@ -300,6 +346,58 @@ Add `roles` and `businessUnits` to the team file:
 ```
 
 Set a per-account scope with the same PATCH request and `{"scope":{"repos":["acme/web"]}}`, or `{"scope":null}` to clear it. A scope limits findings views for scans whose target is a GitHub URL or `owner/name`; unfiltered routes (reports, exports, work history) are refused to a scoped account. It does not limit threads (give a scoped role no `workspace.read`) or findings API keys.
+
+#### Teams for red-team work
+
+Teams own red-team configs, the targets in them and their runs. Add `teams` to the team file, or use the CLI:
+
+```json
+"teams": {
+  "payments": { "members": ["alex"], "groups": ["sec-payments"] },
+  "search": { "groups": ["sec-search"] }
+}
+```
+
+```bash
+0security config set team set-team --config ./team.json --team payments --member alex --group sec-payments
+0security config set team remove-team --config ./team.json --team payments
+```
+
+A team name uses lowercase letters, digits, `-` and `_`. `members` are account IDs; `groups` are identity-provider groups, read from the OIDC groups claim and the SAML group attribute at sign-in, and from SCIM groups. Give a config to a team with `team: payments` in `redteam.yaml` (or **Team** in the console setup form); each run keeps the team its config had when it ran.
+
+Without `teams`, nothing changes. With `teams`, an account is limited to its teams unless it can manage users (owners see everything). A limited account:
+
+- sees runs, reviews, jobs and configs of its teams and untagged ones (shared with the whole workspace);
+- gets 404 for another team's run, export, comparison, review or job, as if it did not exist;
+- cannot start a job on, load, overwrite or save a config for another team;
+- in no team at all, sees only untagged runs.
+
+A run or config whose `team` cannot be read is hidden from limited accounts rather than shared. The run list in the console has a **Team** filter when runs have teams. Like scope, team limits apply with or without a license, so a lapsed license never widens access. Team limits cover red-team pages only; model scans are not tagged.
+
+#### Service accounts for CI
+
+A service account is an identity for a pipeline, not a person. It has a role (default `scanner`), optionally a list of teams that limits its red-team work like a team member's, and API keys that expire (90 days by default) and can be rotated or revoked. It needs a team workspace and an enterprise license with `rbac`; without the license the server refuses its keys.
+
+```bash
+0security config team service-account create --config ./team.json --name github-ci --team payments --expires-in 30
+0security config team service-account list --config ./team.json
+0security config team service-account rotate --config ./team.json --id <id> --grace-hours 24
+0security config team service-account revoke --config ./team.json --id <id> --yes
+```
+
+`create` and `rotate` print the key (`0_sa_...`) once; only a hash is stored. `rotate` stops the old keys at once, or after `--grace-hours` (at most a week) so the pipeline can switch. The server reads the key file on every request, so a revocation applies to the next request. Accounts with `users.manage` can do the same over HTTP: `GET` and `POST /api/team/service-accounts`, `POST /api/team/service-accounts/<id>/rotate`, `DELETE /api/team/service-accounts/<id>` and `DELETE /api/team/service-accounts/<id>/keys/<key-id>`.
+
+A key goes in the `Authorization` header and reaches only these routes, and only when its role has the route's permission:
+
+- `POST /api/redteam/jobs` (`{"kind":"run"}` or `"evals"`, optional `config`), `GET /api/redteam/jobs/<id>`, its `/events` stream and `POST .../cancel`;
+- `POST /api/redteam/model-scans` and `GET` of a scan;
+- `POST /api/redteam/runs` with `{"kind":"attack","results":{...}}` (the `redteam-results.json` of a run) or `"eval"`, optional `config` and `team`, and `GET` of runs and exports.
+
+```bash
+curl -X POST "$URL/api/redteam/jobs" -H "authorization: Bearer $SERVICE_ACCOUNT_KEY" -H "content-type: application/json" -d '{"kind":"run"}'
+```
+
+Every other route answers 403, whatever the role grants, and a role with `settings.write` or `users.manage` cannot be given to a service account. An uploaded run belongs to its config's team; results are masked for credentials and must be a run file the console can read (otherwise 422). Each use, allowed or refused, is an audit log entry (`service-account.use` or `access.*` with the account, route and method); creating, rotating and revoking are entries too. Findings API keys (`findings keys`) stay the way to read or send findings.
 
 #### Roles from your identity provider
 
@@ -365,9 +463,66 @@ The yearly true-up counts people who committed to a connected repository in the 
 0security license usage --repos-file repos.txt --json -o usage.json
 ```
 
-It counts distinct commit authors by normalized email across all branches, leaving out bots (add more with `--exclude <glob>`). `--days <n>` changes the window. Use full clones: shallow ones undercount.
+It counts distinct commit authors by normalized email across all branches, leaving out bots (add more with `--exclude <glob>`). Use Git’s `.mailmap` to map multiple email addresses for one person to the same canonical address. `--days <n>` changes the window. Use full clones: shallow ones undercount.
 
 JSON lists each developer as a salted SHA-256 of the email. The salt is public, so that is an id, not protection. `--show-emails` adds addresses; do not send that output outside your company.
+
+In this example, one developer contributed to both repositories. The repository counts are 1 and 2, and the de-duplicated total is 2.
+
+```text
+Active developers: commit authors in the last 90 days (2026-09-13 to 2026-12-12).
+
+REPOSITORY  DEVELOPERS  COMMITS  BOTS LEFT OUT  HISTORY
+api         1           1        0              full
+web         2           2        0              full
+
+Total, de-duplicated across 2 repositories: 2
+```
+
+The same report with `--json` (example paths shown)
+
+```json
+{
+  "windowDays": 90,
+  "since": "2026-09-13T18:54:22.000Z",
+  "until": "2026-12-12T18:54:22.792Z",
+  "identity": "sha256 of the normalized author email with a fixed salt",
+  "hashSalt": "0security-license-usage-v1:",
+  "totalDevelopers": 2,
+  "developers": [
+    { "id": "b93d02b56364b24d7b2dbfdabced9d010f5888ad7953e6822a62d90d662f9da1" },
+    { "id": "4a467a619884695ebf5b49ddc3d868b6b706e8349d7d4bfc51261317e847d4af" }
+  ],
+  "repositories": [
+    {
+      "path": "/home/example/code/api",
+      "name": "api",
+      "activeDevelopers": 1,
+      "commits": 1,
+      "botsExcluded": 0,
+      "shallow": false,
+      "empty": false,
+      "developers": [
+        { "id": "b93d02b56364b24d7b2dbfdabced9d010f5888ad7953e6822a62d90d662f9da1" }
+      ]
+    },
+    {
+      "path": "/home/example/code/web",
+      "name": "web",
+      "activeDevelopers": 2,
+      "commits": 2,
+      "botsExcluded": 0,
+      "shallow": false,
+      "empty": false,
+      "developers": [
+        { "id": "b93d02b56364b24d7b2dbfdabced9d010f5888ad7953e6822a62d90d662f9da1" },
+        { "id": "4a467a619884695ebf5b49ddc3d868b6b706e8349d7d4bfc51261317e847d4af" }
+      ]
+    }
+  ],
+  "warnings": []
+}
+```
 
 ### Collect findings from many repositories
 
@@ -384,7 +539,28 @@ In CI, prefer `0security findings push`: it reads `ZERO_FINDINGS_URL` and `ZERO_
 
 The server accepts SARIF 2.1.0, `scan --format json` output or a `findings rollup --export` file, up to 20 MB and 5,000 findings per upload. Re-uploads add only new findings. Suppressing needs a reason of at least 8 characters; every status change is kept in an uneditable history.
 
-A write key only sends; a read key only reads. After license grace, new uploads stop; stored findings stay readable.
+A write key only sends, a read key only reads, and an admin key only deletes. After license grace, new uploads stop; stored findings stay readable.
+
+Before anything is stored, the server runs the engine's secret redactor over each finding's title, description, location and evidence. Known key and token shapes, credential assignments, passwords in connection strings, auth headers and secret-looking URL parameters are replaced, so a key that a scanner quoted is not kept.
+
+Findings are kept until you delete them. To remove findings that no upload has reported for a while, set a retention period in days in the server's environment (1 to 3650). This is not a console setting:
+
+```bash
+ZERO_FINDINGS_RETENTION_DAYS=180 0security --host 0.0.0.0 --server-mode
+```
+
+The server checks at startup and then every hour. A finding that a later upload reports again counts as seen then. The server also removes upload records that no remaining finding refers to.
+
+The workspace owner (the `settings.write` permission) can delete findings. In the console, open **Findings**, then **Org**: each finding has a **Delete** action, and with a repository selected, **Delete all findings** removes everything from it. Both ask you to confirm and name what will go. The Org view also shows the retention period. Other roles do not see these actions. Deleting still works after the license expires.
+
+For automation, the owner creates an `admin:findings` key (`0security findings keys create cleanup --scope admin`, or the **Findings API** page in the account menu with access **Delete findings**). It can only delete: it cannot read or send findings, and read and write keys cannot delete. It is not limited to some repositories.
+
+```bash
+curl -X DELETE -H "Authorization: Bearer <admin key>" https://findings.example.com/api/v1/findings/<finding id>      # one finding
+curl -X DELETE -H "Authorization: Bearer <admin key>" "https://findings.example.com/api/v1/findings?repo=acme/api"   # everything from one repository
+```
+
+A signed-in browser session uses the same routes without `/v1` (`/api/findings/<finding id>` and `/api/findings?repo=`). Each delete writes a `findings.delete` audit log entry naming the account or the key, and so does each retention run that removes something. If an account is limited to some repositories, a finding or repository outside that scope returns 404. The triage history stays: it holds who changed a status and the suppression reason, not the finding text.
 
 Limits: one server, one SQLite database. Every signed-in user sees every repository. A finding missing from a later upload is not marked fixed. Results from several computers are not merged.
 

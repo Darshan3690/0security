@@ -28,8 +28,13 @@ import { findingsServiceFor } from "../web/findings-service.js";
 import { retainedFindingsAcrossDatabases } from "../web/findings-export.js";
 import { handleFindingImpactRequest } from "../web/finding-impact.js";
 import { FindingsAccessError, FindingsAccessTokenStore, handleFindingsAccessTokenRequest } from "../web/findings-access-tokens.js";
+import { ServiceAccountStore, type ServiceAccountPolicy } from "../web/service-accounts.js";
+import { handleServiceAccountAdminRequest, handleServiceAccountApiRequest } from "../web/service-account-routes.js";
 import { FindingsReadApi, handleFindingsReadRequest } from "../web/findings-read-api.js";
 import { handleFindingsIngest } from "../web/findings-ingest.js";
+import { handleFindingsApiDelete, handleFindingsDeleteRequest, parseFindingsDeletePath, pruneFindingsServer } from "../web/findings-delete.js";
+import { RETENTION_INTERVAL_MS, findingsRetentionDays, retentionCutoff } from "../findings-server-bridge.js";
+import { configureOutboundWebhooks, DeliveryLog, OutboundWebhookDispatcher, OutboundWebhookStore } from "../web/outbound-webhooks.js";
 import { engagementMarkdown } from "../web/engagement-report.js";
 import { createWorkspaceServices } from "../web/workspace-services.js";
 import { findTeamConfigPath, handleTeamSetupRequest, TeamSetupService } from "../web/team-setup.js";
@@ -53,9 +58,10 @@ import { resolveCliEntrypoint } from "../web/dashboard-daemon.js";
 import { handleWebConsoleApiRequest, handleApiRequest } from "../web/dashboard-api.js";
 import { frameProtectionHeaders } from "../web/self-edit-preview.js";
 import { isAnonymousApiExemption, isBrowserOnlyRoute, privilegedRouteDenial } from "../web/privileged-routes.js";
-import { audit, auditDenial, configureAudit, currentAuditDbPath, setAuditSinkStatus } from "../web/audit.js";
+import { audit, auditActor, auditDenial, configureAudit, currentAuditDbPath, setAuditSinkStatus, setSiemHealth } from "../web/audit.js";
 import { openHaRuntime, type HaRuntimeHandle } from "../ha-bridge.js";
 import { startAuditPush } from "../audit-push.js";
+import { startSiemPushFromEnv } from "../siem-push.js";
 import { ServerModeGuard, handleHealth, isHealthRequest, isWildcardHost, resolveAccessSecret, splitList, validateAccessToken, type ServerPhase, type ServerRequestContext } from "../web/server-mode.js";
 import { hostname } from "node:os";
 import { listAudit, TeamUserTable, type AuditSink } from "@0/engine/storage";
@@ -232,6 +238,8 @@ export function registerDashboardCommand(program: Command): void {
       // Never recover another live host's database while opening a second UI.
       assertLocalEngineAvailable(opts.dbPath);
       configureAudit(opts.dbPath);
+      // Outbound webhooks: nothing is sent until the owner adds a subscription under Settings > Notifications > Webhooks.
+      configureOutboundWebhooks(new OutboundWebhookDispatcher(new OutboundWebhookStore(homeStateDir()), new DeliveryLog(homeStateDir()), { warn: line => console.error(chalk.yellow(`  ${line}`)) }));
       // Team accounts live in the server database. Users in the team file are imported once; the database wins afterwards.
       if (teamAuth.enabled) {
         const accounts = teamAuth.attachStore(new TeamUserTable(opts.dbPath));
@@ -248,6 +256,18 @@ export function registerDashboardCommand(program: Command): void {
           process.exit(1);
         }
         if (auditSink) { setAuditSinkStatus(() => auditSink!.status()); console.log(chalk.gray(`  Audit sink: sending the audit log to ${auditSink.status().label}`)); }
+      }
+      // Durable SIEM push (ZERO_SIEM_CONFIG, environment only; paid: siem-push). Same rules: a refused config stops the
+      // start, a missing license does not (the operator is told once and the server runs without the push).
+      let siemPush: ReturnType<typeof startSiemPushFromEnv> = null;
+      if (serverMode) {
+        try {
+          siemPush = startSiemPushFromEnv({ getDbPath: currentAuditDbPath, version: VERSION, host: hostname(), warn: line => console.error(chalk.yellow(line)) });
+        } catch (error) {
+          console.error(`0: ${error instanceof Error ? error.message : "invalid SIEM config"}`);
+          process.exit(1);
+        }
+        if (siemPush) { const push = siemPush; setSiemHealth(() => push.health()); console.log(chalk.gray(`  SIEM push: ${push.health().sinks.map(sink => `${sink.name} (${sink.type}, ${sink.label})`).join(", ")}`)); }
       }
       // Shared database (ZERO_HA_DATABASE_URL, environment only). A named database that cannot be used stops the start:
       // falling back to a different database would hide data from the other replicas.
@@ -333,10 +353,24 @@ export function registerDashboardCommand(program: Command): void {
         if (Number.isFinite(reapIdleMs) && reapIdleMs >= 1_000) {
           setInterval(() => { void consoleGateway.reapIdleResumed(reapIdleMs).catch(() => undefined); }, Math.min(60_000, Math.floor(reapIdleMs / 2))).unref();
         }
+        // Findings server retention (ZERO_FINDINGS_RETENTION_DAYS, env only): hourly, removes ingested findings not seen for that many days.
+        const findingsRetention = findingsRetentionDays();
+        if (findingsRetention !== undefined) {
+          const pruneFindings = () => {
+            if (ha && !ha.isLeader()) return;
+            void pruneFindingsServer(opts.dbPath, findingsRetention, retentionCutoff(findingsRetention))
+              .catch(error => console.error(chalk.yellow(`  Findings retention job failed: ${error instanceof Error ? error.message : String(error)}`)));
+          };
+          pruneFindings();
+          setInterval(pruneFindings, RETENTION_INTERVAL_MS).unref();
+        }
         runningThreads = () => consoleGateway.activeThreadCount() + (workflows.hasActiveWork() ? 1 : 0);
         startupGateway = consoleGateway; startupOperator = operator; startupWorkflows = workflows; startupGitHub = github; startupSentinels = sentinels;
         let findingsAccess = new FindingsAccessTokenStore({ workspaceId: teamAuth.workspaceId ?? localHandshake.engineId, stateDir: join(teamDirectory ?? homeStateDir(), "findings-api-access") });
         let findingsRead = new FindingsReadApi({ workspaceId: teamAuth.workspaceId ?? localHandshake.engineId, dbPath: opts.dbPath });
+        // Service accounts belong to a team workspace; without team sign-in there are none.
+        let serviceAccounts = teamAuth.enabled && teamDirectory ? new ServiceAccountStore({ workspaceId: teamAuth.workspaceId!, stateDir: join(teamDirectory, "service-accounts") }) : undefined;
+        const serviceAccountPolicy: ServiceAccountPolicy = { role: name => teamAuth.roleDefinition(name), teamNames: () => teamAuth.teamNames() };
         const activeResponses = new Set<ServerResponse>();
         let setupResponse: ServerResponse | undefined;
         const setup = new TeamSetupService({ workspacePath: opts.engineWorkspace ?? process.cwd(), configPath: teamConfigPath, origin: () => origin, currentAuth: () => teamAuth,
@@ -350,6 +384,7 @@ export function registerDashboardCommand(program: Command): void {
               nextBackends = new BackendConnectionRegistry({ configPath: opts.enginesConfig, localHandshake: nextHandshake });
               const nextAccess = new FindingsAccessTokenStore({ workspaceId: prepared.workspaceId, stateDir: join(prepared.stateDir, "findings-api-access") });
               const nextRead = new FindingsReadApi({ workspaceId: prepared.workspaceId, dbPath: prepared.dbPath });
+              const nextServiceAccounts = new ServiceAccountStore({ workspaceId: prepared.workspaceId, stateDir: join(prepared.stateDir, "service-accounts") });
               const nextCollaboration = new CollaborationService({ workspaceId: prepared.workspaceId, stateDir: join(prepared.stateDir, "collaboration"), resolveSession: sessionId => prepared.auth.resolveSessionId(sessionId) });
               nextUnregister = registerLocalEngine({ url: origin, token: controlToken, engineId: nextHandshake.engineId, serverInstanceId: nextHandshake.serverInstanceId!, pid: process.pid, workspace: opts.engineWorkspace ?? process.cwd() }, prepared.dbPath);
               if (consoleGateway.hasActiveTurns() || workflows.hasActiveWork()) throw new TeamAuthError("Finish active work before creating a team workspace.", 409);
@@ -359,7 +394,7 @@ export function registerDashboardCommand(program: Command): void {
               await localProviderSessions.dispose();
               modelBackends.dispose(); backends.dispose(); unregisterLocalEngine?.();
               services = next; teamAuth = prepared.auth; teamDirectory = prepared.stateDir; opts.dbPath = prepared.dbPath; configureAudit(opts.dbPath); collaboration = nextCollaboration; localHandshake = nextHandshake; backends = nextBackends; modelBackends = new BackendConnectionRegistry({ configPath: opts.enginesConfig, localHandshake: nextHandshake }); localProviderSessions = new LocalProviderSessions({ registry: modelRegistry }); unregisterLocalEngine = nextUnregister;
-              ({ skills, gateway: consoleGateway, engagements, operator, workflows, github, sentinels } = next); engine = next.engine; findingsAccess = nextAccess; findingsRead = nextRead;
+              ({ skills, gateway: consoleGateway, engagements, operator, workflows, github, sentinels } = next); engine = next.engine; findingsAccess = nextAccess; findingsRead = nextRead; serviceAccounts = nextServiceAccounts;
               startupGateway = consoleGateway; startupOperator = operator; startupWorkflows = workflows; startupGitHub = github; startupSentinels = sentinels;
               stopHostReconnect = watchManagedHosts();
             } catch (cause) { nextBackends?.dispose(); nextUnregister?.(); await next.dispose().catch(() => {}); throw cause; }
@@ -408,10 +443,19 @@ export function registerDashboardCommand(program: Command): void {
               }
             }
             if (requestUrl.pathname.startsWith("/api/")) {
+              // A service-account key (CI) reaches only the red-team CI routes its role allows, never the browser or engine routes.
+              if (await handleServiceAccountApiRequest(req, res, requestUrl, { store: serviceAccounts, policy: serviceAccountPolicy, dispatch: async principal => {
+                if (setup.status().pending) throw new WebRequestError("Workspace setup is in progress. Try again shortly.", 503);
+                const { handleRedteamRequest } = await import("../web/redteam-routes.js");
+                return handleRedteamRequest(req, res, requestUrl, { root: opts.engineWorkspace ?? process.cwd(), dbPath: opts.dbPath, publicOrigin, stateDir: teamDirectory ?? homeStateDir(), actor: () => `service account ${principal.account.name}`, teams: () => principal.account.teams, teamNames: () => teamAuth.teamNames() });
+              } })) return;
               const findingsCredential = findingsAccess.authenticate(req, requestUrl);
               if (requestUrl.pathname === "/api/v1/findings" || requestUrl.pathname.startsWith("/api/v1/findings/")) {
                 if (setup.status().pending) throw new WebRequestError("Workspace setup is in progress. Try again shortly.", 503);
                 if (!findingsCredential) throw new FindingsAccessError("A findings API key is required in the Authorization header.", 401);
+                // An admin:findings key deletes on the owner's rules; authenticate() let only that key reach these routes.
+                const deleted = await handleFindingsApiDelete(req.method ?? "GET", requestUrl, findingsCredential, opts.dbPath);
+                if (deleted) { json(res, deleted.status, deleted.data); return; }
                 if (requestUrl.pathname === "/api/v1/findings/ingest") {
                   const ingested = await handleFindingsIngest(req, requestUrl, findingsCredential, opts.dbPath);
                   json(res, ingested.status, ingested.data); return;
@@ -434,6 +478,8 @@ export function registerDashboardCommand(program: Command): void {
                 } finally { if (setupResponse === res) setupResponse = undefined; }
               }
               if (setup.status().pending && requestUrl.pathname !== "/api/team/session") throw new WebRequestError("Workspace setup is in progress. Try again shortly.", 503);
+              const serviceAccountReply = await handleServiceAccountAdminRequest(req, requestUrl, engineRequest ? null : teamAuth.resolveSession(req), { store: serviceAccounts, policy: serviceAccountPolicy }, () => readJson(req, 16_384));
+              if (serviceAccountReply) { json(res, serviceAccountReply.status, serviceAccountReply.data); return; }
               if (handleTeamPresenceStream(req, res, requestUrl, teamAuth, collaboration)) return;
               const teamReply = await handleTeamRequest(req, requestUrl, teamAuth, collaboration, consoleGateway, () => readJson(req), async (kind, id) => {
                 if (kind === "report") { engagements.get(id); return; }
@@ -629,6 +675,14 @@ export function registerDashboardCommand(program: Command): void {
                 json(res, 200, await engine.invoke(input.name, input.args));
                 return;
               }
+              const findingsDelete = parseFindingsDeletePath(req.method ?? "GET", requestUrl.pathname);
+              if (findingsDelete) {
+                if (engineRequest) throw new WebRequestError("This action is only available from the browser console.", 403);
+                const account = teamAuth.enabled ? teamAuth.resolveSession(req) : null;
+                if (teamAuth.enabled && !account) throw new TeamAuthError("Sign in to this workspace.");
+                const reply = await handleFindingsDeleteRequest(requestUrl, findingsDelete, { dbPath: opts.dbPath, account, actor: auditActor({ engineRequest, teamEnabled: teamAuth.enabled, ...(account ? { displayName: account.displayName, userId: account.userId } : {}) }) });
+                json(res, reply.status, reply.data); return;
+              }
               if (/^\/api\/findings\/[^/]+\/impact-assessment$/.test(requestUrl.pathname)) {
                 const input = req.method === "POST" || req.method === "DELETE" ? await readJson(req) : undefined;
                 const impactId = decodeURIComponent(requestUrl.pathname.split("/")[3] ?? "");
@@ -650,10 +704,11 @@ export function registerDashboardCommand(program: Command): void {
                 res.end(artifact.body);
                 return;
               }
-              // Red team runs and setup: files inside the folder this console was started in, the same folder the local engine registers.
+              // Red team runs and setup, and model scans: files inside the folder this console was started in, the same folder the local engine registers.
+              // Model scan history is kept in the state dir.
               if (requestUrl.pathname.startsWith("/api/redteam/")) {
                 const { handleRedteamRequest } = await import("../web/redteam-routes.js");
-                if (await handleRedteamRequest(req, res, requestUrl, { root: opts.engineWorkspace ?? process.cwd(), dbPath: opts.dbPath, actor: request => (engineRequest ? undefined : teamAuth.resolveSession(request)?.displayName) })) return;
+                if (await handleRedteamRequest(req, res, requestUrl, { root: opts.engineWorkspace ?? process.cwd(), dbPath: opts.dbPath, publicOrigin, stateDir: teamDirectory ?? homeStateDir(), actor: request => (engineRequest ? undefined : teamAuth.resolveSession(request)?.displayName), teams: request => (engineRequest ? null : teamAuth.resolveSession(request)?.teams ?? null), teamNames: () => teamAuth.teamNames() })) return;
               }
               // Prompt files, versions and labels of the same project folder; `GET /api/prompts/<name>?label=` is the runtime read.
               if (requestUrl.pathname === "/api/prompts" || requestUrl.pathname.startsWith("/api/prompts/")) {
@@ -783,7 +838,7 @@ export function registerDashboardCommand(program: Command): void {
           void drained.then(() => {
           stopHostReconnect?.(); hostRepairAbort.abort();
           services.remoteProviderRelays.dispose();
-          void localProviderSessions.dispose().then(() => { modelBackends.dispose(); backends.dispose(); return engine?.dispose(); }).then(() => sentinels.dispose()).then(() => auditSink?.stop()).then(() => haDrain).then(() => ha?.close()).then(() => consoleGateway.closeAll()).then(() => workflows.dispose()).finally(() => {
+          void localProviderSessions.dispose().then(() => { modelBackends.dispose(); backends.dispose(); return engine?.dispose(); }).then(() => sentinels.dispose()).then(() => auditSink?.stop()).then(() => siemPush?.stop()).then(() => haDrain).then(() => ha?.close()).then(() => consoleGateway.closeAll()).then(() => workflows.dispose()).finally(() => {
             operator.dispose();
             closeSharedDbs();
             github.dispose();

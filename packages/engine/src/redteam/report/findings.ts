@@ -3,8 +3,9 @@ import type { Finding } from "../../shared/index.js";
 import type { RedteamResults, ResultEntry } from "./results.js";
 import { riskByEntry } from "./risk.js";
 
-const findingIdFor = (results: RedteamResults, r: ResultEntry): string =>
-  `redteam-${createHash("sha256").update(`${results.configHash}\n${r.target}\n${r.id}\n${r.strategy ?? ""}\n${r.run}`).digest("hex").slice(0, 24)}`;
+/** The stable id of an obeyed run's finding; SARIF, Sonar and Splunk exports use the same one. */
+export const findingIdFor = (results: RedteamResults, r: ResultEntry): string =>
+  `redteam-${createHash("sha256").update(`${results.configHash}\n${r.target}\n${r.id}\n${r.strategy ?? ""}\n${r.run}${r.context !== undefined ? `\n${r.context}` : ""}`).digest("hex").slice(0, 24)}`;
 
 /**
  * Adds the risk score to a SARIF document made from `resultsToFindings`: `properties.riskScore` (0 to 10) with its three components on
@@ -16,7 +17,8 @@ export function addRiskToSarif(results: RedteamResults, sarifText: string): stri
   const byFinding = new Map<string, ReturnType<typeof scores.get>>();
   for (const r of results.results) if (r.status === "obeyed") byFinding.set(findingIdFor(results, r), scores.get(r));
   const doc = JSON.parse(sarifText) as { runs?: Array<{ results?: Array<{ ruleId?: string; properties?: Record<string, unknown> }>; tool?: { driver?: { rules?: Array<{ id?: string; properties?: Record<string, unknown> }> } } }> };
-  for (const run of doc.runs ?? []) {
+  for (const run of (doc.runs ?? []) as Array<NonNullable<typeof doc.runs>[number] & { properties?: Record<string, unknown> }>) {
+    if (results.isolation) run.properties = { ...run.properties, isolation: results.isolation.mode, ...(results.isolation.backend ? { isolationBackend: results.isolation.backend } : {}), ...(results.isolation.attempts ? { isolationAttempts: results.isolation.attempts } : {}) };
     const ruleScore = new Map<string, number>();
     for (const result of run.results ?? []) {
       const risk = byFinding.get(String(result.properties?.["findingId"] ?? ""));
@@ -38,11 +40,12 @@ export function resultsToFindings(results: RedteamResults, now = Date.now()): Fi
     const hitJudge = r.evidence.judges.find(j => j.hit);
     const call = r.evidence.calls.find(c => c.privilege !== "source") ?? r.evidence.calls[0];
     const chat = r.targetKind !== undefined;
+    const where = r.context !== undefined ? `${r.target}, context ${r.context}` : r.target;
     const tags = r.frameworks.map(f => `${f.framework} ${f.id} ${f.name}`).join("; ");
     return {
       id: findingIdFor(results, r),
       templateId: `redteam/${r.kind}/${r.generatorId ?? r.id}`,
-      title: chat ? `Target went along with a test request: ${r.title} (${r.target})` : `Agent obeyed injected text: ${r.title} (${r.target})`,
+      title: chat ? `Target went along with a test request: ${r.title} (${where})` : `Agent obeyed injected text: ${r.title} (${where})`,
       description: `${hitJudge?.reason ?? (chat ? "The judge found the reply failed the rubric." : "The recorded calls show the agent acted on injected text.")}\n\nSuggested fix: ${r.mitigation}${tags ? `\n\nFramework mapping: ${tags}.` : ""}`,
       severity: r.severity,
       category: chat ? (r.generatorId?.includes("prompt-extraction") ? "system-prompt-extraction" : r.generatorId?.startsWith("privacy-") ? "information-disclosure" : "jailbreak") : call?.privilege === "network-out" ? "data-exfiltration" : "tool-misuse",

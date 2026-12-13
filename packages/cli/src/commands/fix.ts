@@ -22,7 +22,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { Option, type Command } from "commander";
-import { assertSmolvmLinuxReady, bumpJavaDependency, parseDependencyFinding, realpathLoose, smolvmLinuxConfigFromEnv, untrustedGitActionConfig, untrustedGitEnv } from "@0/engine";
+import { assessResolvedVersion, assertSmolvmLinuxReady, bumpJavaDependency, parseDependencyFinding, parseResolutionOutput, planResolutionCheck, realpathLoose, resolutionCheckCommand, smolvmLinuxConfigFromEnv, untrustedGitActionConfig, untrustedGitEnv, writeRefreshedLockfiles, type BuildTool } from "@0/engine";
 import { fixPrompt, type FixPolicy, type FixPromptFinding, type RootCause } from "@0/engine/shared";
 import { loadPolicyBundle } from "../policy-bundle/index.js";
 import { loadFixPolicyFile, parseFixPolicyDocument, type FixPolicyOptions, type LoadedFixPolicy } from "./fix-policy.js";
@@ -39,7 +39,7 @@ import { resolveFindingId, shortFindingId } from "../finding-id.js";
 import type { Host, VerifiedFixPush } from "../host/index.js";
 import type { FindingRecord } from "./burndown.js";
 import { selectFixHost } from "../host/fix-host.js";
-import { MAX_REVIEWERS, commitSubject, footerText, isDraft, needsTicket, parseTicket, pullRequestTitle, renderBodyTemplate, resolveBranchPrefix, type PullRequestConventions } from "./fix-conventions.js";
+import { MAX_REVIEWERS, commitSubject, footerText, isDraft, linkedTitle, needsTicket, parseTicket, pullRequestTitle, TICKET_PATTERN, renderBodyTemplate, resolveBranchPrefix, withCliConventions, type PullRequestConventions } from "./fix-conventions.js";
 import { CODEOWNERS_PATHS, reviewersFromCodeowners } from "./fix-codeowners.js";
 import { finishWithError, UsageError } from "./output.js";
 import { applySandboxProfile, validateMavenSettingsFile, isPinnedImage, makeSandboxCache, NETWORK_CANARY, runInSandbox, sandboxLabel, validateSandboxImage, type SandboxSpec } from "./fix-sandbox.js";
@@ -351,6 +351,7 @@ export interface FixOptions extends ConsoleTransportOptions {
   host?: string; bitbucketUrl?: string; centralPolicyDigest?: string; attachedPolicyEnvelope?: string;
   retryPublication?: boolean; pi?: boolean; engineWorkspace?: string; engineReceipt?: string; provider?: string; reasoning?: string; sourceFile?: string; includeFile?: string[]; signal?: AbortSignal;
   repo?: string; base?: string; test?: string[]; ready?: boolean; budget: string; model?: string; timeout: string; pr: boolean; format?: string; policy?: string; policyBundle?: string; policyBundleKey?: string[]; policyBundleKeyFile?: string[]; repoPolicy?: boolean; centralFixPolicy?: (local: FixPolicy | undefined) => FixPolicy; sandbox?: string; sandboxImage?: string; sandboxNetwork?: boolean; variants?: boolean; variantBudget?: string; sandboxSetup?: string[]; sandboxProfile?: string; sandboxMavenSettings?: string; ticket?: string;
+  reviewer?: string[]; codeowners?: boolean; draft?: boolean; linkIssue?: string;
 }
 
 export interface FixPublicationReceipt {
@@ -526,8 +527,12 @@ async function runFixFlow(id: string, options: FixOptions, deps: FixDeps): Promi
     const loaded: LoadedFixPolicy | undefined = bundle
       ? { ...parseFixPolicyDocument(bundle.policyText, "the policy bundle"), source: `signed policy bundle ${bundle.source} (version ${bundle.version})`, fromRepo: false }
       : deps.loadPolicy(repo, options);
-    const conventions: PullRequestConventions | undefined = loaded && !loaded.fromRepo ? loaded.conventions : undefined;
-    const ticket = parseTicket(options.ticket);
+    const policyConventions: PullRequestConventions | undefined = loaded && !loaded.fromRepo ? loaded.conventions : undefined;
+    const conventions = withCliConventions(policyConventions, options);
+    if (options.linkIssue && options.ticket && options.linkIssue.toUpperCase() !== options.ticket.toUpperCase()) throw new UsageError("--link-issue and --ticket name different keys; pass one key.");
+    if (options.linkIssue !== undefined && !TICKET_PATTERN.test(options.linkIssue)) throw new UsageError("--link-issue must look like SEC-123: letters, a dash and digits.");
+    const ticket = parseTicket(options.ticket ?? options.linkIssue);
+    const linkIssue = options.linkIssue !== undefined ? ticket : undefined;
     if (needsTicket(conventions) && !ticket) throw new UsageError("The pull request settings in your policy use {ticket}. Pass --ticket with a key such as SEC-123.");
     const prefix = resolveBranchPrefix(conventions?.branchPrefix ?? BRANCH_PREFIX, ticket);
     const named = { ...finding, ...(ticket ? { ticket } : {}) };
@@ -546,18 +551,16 @@ async function runFixFlow(id: string, options: FixOptions, deps: FixDeps): Promi
       options.signal?.throwIfAborted();
       const bodyFile = join(temp!, "body.md");
       deps.writeFile(bodyFile, body);
+      const reviewers = conventions ? await chooseReviewers(deps, repo, base.ref, conventions, finding.path) : [];
       let url: string;
       if (existing) {
         url = existing.url;
         await host.updatePullRequestBody(existing.number, bodyFile);
         if (existing.isDraft !== draft) await host.setPullRequestReady(existing.number, !draft);
       } else {
-        url = await host.createPullRequest({ base: base.name, head: branch, title: pullRequestTitle(named, conventions), bodyFile, draft });
+        url = await host.createPullRequest({ base: base.name, head: branch, title: linkedTitle(pullRequestTitle(named, conventions), linkIssue), bodyFile, draft, ...(reviewers.length ? { reviewers } : {}) });
       }
-      if (conventions) {
-        const reviewers = await chooseReviewers(deps, repo, base.ref, conventions, finding.path);
-        if (conventions.labels?.length || reviewers.length) await decoratePullRequest(host, url, { ...conventions, reviewers }, deps.err);
-      }
+      if (conventions && (conventions.labels?.length || reviewers.length)) await decoratePullRequest(host, url, { ...conventions, reviewers }, deps.err);
       return { url, created: !existing, draft };
     };
 
@@ -651,7 +654,7 @@ async function runFixFlow(id: string, options: FixOptions, deps: FixDeps): Promi
     // A Maven or Gradle dependency finding with a fixed version is a version edit: make it directly, with no model call, and
     // leave the cases it cannot decide (a parent or BOM outside the repository, a variable, a range) to the model.
     const direct = workbenchFix || options.engineReceipt || inferredSource || usedScanFile || options.sourceFile || options.includeFile?.length
-      ? { applied: false as const, reason: undefined } : directJavaBump(tree, finding);
+      ? { applied: false as const, reason: undefined, advisoryOnly: undefined } : directJavaBump(tree, finding);
     if (!direct.applied && !finding.path && finding.startLine === undefined && finding.endLine === undefined
         && (requirePi || deps.proposePiFix) && dependencyHead(`${finding.title}\n${finding.description}`)) {
       const target = finding.scanTarget || (options.repo ? resolve(options.repo) : undefined);
@@ -664,13 +667,24 @@ async function runFixFlow(id: string, options: FixOptions, deps: FixDeps): Promi
         }
       }
     }
+    if (!direct.applied && direct.advisoryOnly) {
+      // No fixed version: there is nothing safe to change, so no model is asked and no pull request is opened.
+      deps.err("the advisory names no fixed version; writing an advisory note instead of a change (no model call)");
+      const advisory = javaAdvisoryNote(finding, "the advisory names no fixed version, so there is no safe version to change to");
+      const unchanged: FixOutcome = { ...outcomeBase, changed: false, committed: false, checks: [], verified: false, costUsd: 0, tokens: 0, ...(advisory ? { advisory } : {}) };
+      await remember(unchanged);
+      return unchanged;
+    }
     if (!direct.applied && finding.piSourceReview && !finding.path) {
       throw new UsageError("Select a committed file for this uncited Pi finding with --source-file <path>.");
     }
     let thread: ThreadOutcome;
+    // The build tool confirms a direct bump where the operator's checks run: a sandbox, or this machine when --test was given.
+    const resolution = direct.applied && !workbenchFix && (sandbox || options.test?.length) ? planResolutionCheck(tree, direct.tool) : undefined;
     if (direct.applied) {
       deps.err(direct.log);
-      thread = { costUsd: 0, tokens: 0, reply: direct.summary, failed: false, timedOut: false, budgetExhausted: false };
+      const unchecked = resolution ? "" : "\n\nThe resolved version was not checked: no --test or --sandbox ran, so 0 did not run the build tool. Run `mvn dependency:tree` or `gradle dependencies` to confirm it.";
+      thread = { costUsd: 0, tokens: 0, reply: `${direct.summary}${unchecked}`, failed: false, timedOut: false, budgetExhausted: false };
     } else if (requirePi || finding.piSourceReview || (deps.proposePiFix && supportsPiSourceFix(finding))) {
       deps.err("requesting a bounded Pi source edit");
       const piInput: Parameters<typeof proposePiFix>[0] = {
@@ -720,6 +734,24 @@ async function runFixFlow(id: string, options: FixOptions, deps: FixDeps): Promi
     }
     const checks: CheckResult[] = [];
     let sandboxNotes: SandboxNotes | undefined;
+    /** Ask the build tool which version it resolves after a direct bump; refresh Gradle lockfiles. False when it still resolves an old version. */
+    let blocked: string | undefined;
+    const checkResolution = async (spec: SandboxSpec | undefined, offline: boolean): Promise<void> => {
+      if (!resolution || !direct.applied) return;
+      const label = `resolution check: ${direct.name} at ${direct.fixedVersion} or newer (${resolution.tool === "maven" ? "mvn dependency:tree" : "gradle dependencies"})`;
+      deps.err(`running ${label}${spec ? ` in a sandbox (${sandboxLabel(spec)})` : ""}`);
+      const ran = await deps.check(tree, resolutionCheckCommand(resolution, { offline }), spec, options.signal);
+      const parsed = ran.code === 0 ? parseResolutionOutput(ran.output, resolution) : undefined;
+      if (!parsed?.complete) { checks.push({ ...ran, command: label, code: ran.code || 1 }); return; }
+      const refreshed = writeRefreshedLockfiles(tree, parsed.lockfiles);
+      if (refreshed.length) deps.err(`refreshed ${refreshed.join(", ")}`);
+      const verdict = assessResolvedVersion(parsed.components, direct.name, direct.fixedVersion);
+      const output = verdict.ok
+        ? `The build resolves ${direct.name} ${verdict.versions.join(", ")}.${refreshed.length ? ` Refreshed ${refreshed.join(", ")}.` : ""}`
+        : `The bump did not take effect: ${verdict.reason}`;
+      checks.push({ command: label, code: verdict.ok ? 0 : 1, output, ...(ran.sandbox ? { sandbox: ran.sandbox } : {}) });
+      if (!verdict.ok) blocked = verdict.reason;
+    };
     if (workbenchFix?.kind === "proposal") {
       if (options.test?.length && proposedPatch) {
         const files = Object.fromEntries(proposedPatch.paths.map(path => {
@@ -745,7 +777,16 @@ async function runFixFlow(id: string, options: FixOptions, deps: FixDeps): Promi
         await deps.git(repo, ["worktree", "add", "--quiet", "--detach", setupTree, proposedPatch.head]);
       }
       let ready = true;
-      for (const command of options.sandboxSetup) {
+      if (resolution) {
+        // Online first, before the operator's setup: download the dependency plugin and the new version, and refresh lockfiles
+        // so the setup and the offline checks see the bumped build. The offline resolution check below reads the result.
+        const prefetch = resolutionCheckCommand(resolution, options.sandboxMavenSettings && resolution.tool === "maven" ? { mavenSettings: "/run/secrets/maven-settings.xml" } : {});
+        deps.err(`setup in a sandbox (${sandboxLabel(online)}): resolve the bumped dependencies`);
+        const result = await deps.check(tree, prefetch, online, options.signal);
+        if (result.code !== 0) { checks.push({ ...result, command: "setup: resolve the bumped dependencies" }); ready = false; }
+        else writeRefreshedLockfiles(tree, parseResolutionOutput(result.output, resolution).lockfiles);
+      }
+      if (ready) for (const command of options.sandboxSetup) {
         if (options.signal?.aborted) { ready = false; break; }
         deps.err(`setup in a sandbox (${sandboxLabel(online)}): ${command}`);
         const result = await deps.check(setupTree ?? tree, command, online, options.signal);
@@ -757,10 +798,12 @@ async function runFixFlow(id: string, options: FixOptions, deps: FixDeps): Promi
         checks.push({ ...canary, command: "network-off canary" });
         ready = canary.code === 0;
       }
-      if (ready) for (const command of options.test ?? []) { if (options.signal?.aborted) break; deps.err(`running in a sandbox (${sandboxLabel(offline)}): ${command}`); checks.push(await deps.check(tree, command, offline, options.signal)); }
+      if (ready) await checkResolution(offline, true);
+      if (ready && !blocked) for (const command of options.test ?? []) { if (options.signal?.aborted) break; deps.err(`running in a sandbox (${sandboxLabel(offline)}): ${command}`); checks.push(await deps.check(tree, command, offline, options.signal)); }
     } else {
       if (sandbox) sandboxNotes = { setup: false, pinned: isPinnedImage(sandbox.image) };
-      for (const command of options.test ?? []) { if (options.signal?.aborted) break; deps.err(`running${sandbox ? ` in a sandbox (${sandboxLabel(sandbox)})` : ""}: ${command}`); checks.push(await deps.check(tree, command, sandbox, options.signal)); }
+      if (!options.signal?.aborted) await checkResolution(sandbox, Boolean(sandbox && (sandbox.backend === "smolvm" || !sandbox.network)));
+      if (!blocked) for (const command of options.test ?? []) { if (options.signal?.aborted) break; deps.err(`running${sandbox ? ` in a sandbox (${sandboxLabel(sandbox)})` : ""}: ${command}`); checks.push(await deps.check(tree, command, sandbox, options.signal)); }
     }
     const cancelledBeforeCommit = async (): Promise<FixOutcome> => {
       const outcome: FixOutcome = { ...common, cancelled: true, changed: false, committed: false, verified: false, checks };
@@ -768,6 +811,15 @@ async function runFixFlow(id: string, options: FixOptions, deps: FixDeps): Promi
       return outcome;
     };
     if (options.signal?.aborted) return cancelledBeforeCommit();
+    if (blocked) {
+      // The edit is in the build files but the build still resolves the vulnerable version: a pull request would claim a fix
+      // that is not there. Nothing is committed; the advisory says what to change instead.
+      deps.err(`the bump did not take effect (${blocked.replace(/\.$/, "")}); no commit and no pull request`);
+      const advisory = javaAdvisoryNote(finding, `0 changed the build files, but ${blocked}`);
+      const outcome: FixOutcome = { ...common, changed: false, committed: false, verified: false, checks, ...(advisory ? { advisory } : {}) };
+      await remember(outcome);
+      return outcome;
+    }
     const verified = checks.every(check => check.code === 0) && !thread.failed;
 
     if (proposedPatch && checks.length) {
@@ -812,7 +864,8 @@ async function runFixFlow(id: string, options: FixOptions, deps: FixDeps): Promi
       ...(FIX_OBJECT_ID.test(reportedCommit) ? { commit: reportedCommit } : {}) };
     // The fix is the other trigger for a variant hunt: the tree now holds the fix, so a site that still has the bug stands out.
     const followUp = async (done: FixOutcome): Promise<FixOutcome> => {
-      if (proposal || !deps.variants || options.variants === false || !finding.dbPath || !finding.scanId || finding.variantOf) return done;
+      // A version bump has no code pattern to hunt for: no variant thread, no model spend.
+      if (proposal || direct.applied || !deps.variants || options.variants === false || !finding.dbPath || !finding.scanId || finding.variantOf) return done;
       const parent: VariantParent = {
         id: finding.id, dbPath: finding.dbPath, scanId: finding.scanId, title: finding.title, category: finding.category, severity: finding.severity, description: finding.description,
         ...(finding.path ? { path: finding.path } : {}), ...(finding.startLine ? { startLine: finding.startLine } : {}), ...(finding.endLine ? { endLine: finding.endLine } : {}), ...(finding.rootCause ? { rootCause: finding.rootCause } : {}),
@@ -876,7 +929,8 @@ async function runFixFlow(id: string, options: FixOptions, deps: FixDeps): Promi
       await deps.record?.({ repo, fingerprint: finding.fingerprint, outcome: pendingPublication });
     }
     const draft = isDraft(verified, conventions, !checks.length && !options.ready);
-    const body = pullRequestBody(finding, thread.reply, checks, footerText(conventions), draft && verified && !checks.length,
+    const footer = [footerText(conventions), linkIssue ? `Issue: ${linkIssue}` : undefined].filter(Boolean).join("\n\n") || undefined;
+    const body = pullRequestBody(finding, thread.reply, checks, footer, draft && verified && !checks.length,
       conventions?.bodyTemplate ? { template: conventions.bodyTemplate, ...(ticket ? { ticket } : {}) } : undefined, direct.applied, sandboxNotes);
     let pullRequest: NonNullable<FixOutcome["pullRequest"]>;
     try { pullRequest = await publish(body, draft, push); }
@@ -985,14 +1039,34 @@ export function javaAdvisoryNote(finding: Pick<FindingToFix, "title" | "descript
 
 type ThreadOutcome = { id?: string; reply?: string; error?: string; failed: boolean; tokens?: number; timedOut: boolean; budgetExhausted: boolean; costUsd?: number; costUnknown?: true };
 
-/** Edit the version of a Maven or Gradle dependency named by a dependency finding. `reason` is empty when the finding is not one. */
-export function directJavaBump(tree: string, finding: Pick<FindingToFix, "title" | "description">): { applied: true; log: string; summary: string } | { applied: false; reason: string } {
-  const parsed = parseDependencyFinding(`${finding.title}\n${finding.description}`);
-  if (!parsed) return { applied: false, reason: "" };
-  const result = bumpJavaDependency(tree, { name: parsed.name, fixedVersion: parsed.fixedVersion, currentVersion: parsed.currentVersion });
+export type DirectJavaBump =
+  | { applied: true; log: string; summary: string; tool: BuildTool; name: string; fixedVersion: string }
+  | { applied: false; reason: string; /** A Java dependency finding whose advisory names no fixed version: write the advisory, change nothing. */ advisoryOnly?: true };
+
+/**
+ * Edit the version of a Maven or Gradle dependency named by a dependency finding. `reason` is empty when the finding is not
+ * one. A dependency declared nowhere in the repository (transitive) is pinned with a managed entry or a Gradle constraint.
+ */
+export function directJavaBump(tree: string, finding: Pick<FindingToFix, "title" | "description" | "path">): DirectJavaBump {
+  const text = `${finding.title}\n${finding.description}`;
+  const parsed = parseDependencyFinding(text);
+  if (!parsed) return isJavaDependencyFinding(finding) ? { applied: false, reason: "the advisory names no fixed version", advisoryOnly: true } : { applied: false, reason: "" };
+  const head = dependencyHead(text);
+  // Pin a transitive package only for a finding that came from a Maven or Gradle build file, in the build tool that file names:
+  // a package of another ecosystem with a group/name shape (Composer) must never become a Maven pin.
+  const java = isJavaDependencyFinding(finding);
+  const prefer = /(?:^|\/)pom\.xml$/.test(finding.path ?? "") ? "maven" as const : "gradle" as const;
+  const result = bumpJavaDependency(tree, { name: parsed.name, fixedVersion: parsed.fixedVersion, currentVersion: parsed.currentVersion, transitive: java, ...(java ? { prefer } : {}), ...(head ? { advisory: head.advisory } : {}) });
   if (!result.applied) return { applied: false, reason: result.reason };
-  const lines = result.edits.map(edit => `${edit.path}:${edit.line} ${edit.where}: ${edit.was} to ${edit.now}`);
-  return { applied: true, log: `changed ${parsed.name} to ${parsed.fixedVersion} directly (no model call): ${lines.join("; ")}`, summary: `0 changed the version of ${parsed.name} from ${parsed.currentVersion} to the lowest fixed version, ${parsed.fixedVersion}, where the repository sets it. The version edit used no model.\n\n${lines.map(line => `- ${line}`).join("\n")}` };
+  const lines = result.edits.map(edit => result.transitive ? `${edit.path}:${edit.line} ${edit.where}: ${edit.now}` : `${edit.path}:${edit.line} ${edit.where}: ${edit.was} to ${edit.now}`);
+  const what = result.transitive
+    ? `0 pinned ${parsed.name}, a transitive dependency at ${parsed.currentVersion}, to the lowest fixed version, ${parsed.fixedVersion}, with ${result.tool === "maven" ? "a dependencyManagement entry in the root pom.xml" : "a dependency constraint"}. It adds no direct dependency.`
+    : `0 changed the version of ${parsed.name} from ${parsed.currentVersion} to the lowest fixed version, ${parsed.fixedVersion}, where the repository sets it.`;
+  return {
+    applied: true, tool: result.tool, name: parsed.name, fixedVersion: parsed.fixedVersion,
+    log: `${result.transitive ? "pinned transitive" : "changed"} ${parsed.name} to ${parsed.fixedVersion} directly (no model call): ${lines.join("; ")}`,
+    summary: `${what} The version edit used no model.\n\n${lines.map(line => `- ${line}`).join("\n")}`,
+  };
 }
 
 async function runThread(client: ConsoleClient, deps: FixDeps, folder: string, finding: FindingToFix, options: FixOptions, budget: number, policy?: FixPolicy, sandboxed = false): Promise<ThreadOutcome> {
@@ -1047,6 +1121,10 @@ export function registerFixCommand(program: Command, deps: FixDeps = defaults): 
     .option("--policy-bundle-key <key>", "Ed25519 public key as inline text (PEM, base64 or hex; never a path) allowed to sign policy bundles; repeat for several. Also ZERO_POLICY_BUNDLE_KEY", collect)
     .option("--policy-bundle-key-file <path>", "File holding an Ed25519 public key allowed to sign policy bundles: an absolute path, not a symlink, outside the current folder and every repository being fixed (--repo); repeat for several. Also ZERO_POLICY_BUNDLE_KEY_FILE", collect)
     .option("--ticket <key>", "Ticket key such as SEC-123 for the {ticket} placeholder in your policy's pull request settings")
+    .option("--reviewer <name>", "Ask this person or team to review the pull request (Bitbucket Cloud: the account UUID in braces); repeat or separate with commas. Adds to the policy's reviewers", collect)
+    .option("--codeowners", "Also ask the CODEOWNERS owners of the changed file, read from the base branch (.github/, the root, docs/ or .bitbucket/)")
+    .option("--draft", "Always open the pull request as a draft, even when every check passed")
+    .option("--link-issue <key>", "Issue key such as SEC-123 to link: it goes in front of the title and in the body, where Jira's code host integrations find it, and fills {ticket}")
     .option("--repo-policy", "Also read fix-policy.* or .zero/fix-policy.* from the repository being fixed (untrusted content; off by default)")
     .option("--no-variants", "Do not rescan the recorded variants or hunt for the same bug at other sites after the fix")
     .option("--variant-budget <usd>", "Spend cap for each variant thread, in USD", String(DEFAULT_VARIANT_BUDGET_USD))
@@ -1062,7 +1140,7 @@ export function registerFixCommand(program: Command, deps: FixDeps = defaults): 
     .option("--timeout <seconds>", "Maximum seconds to wait for the fix", String(DEFAULT_TIMEOUT_SECONDS))
     .addOption(new Option("--format <format>", "Output: text or json").choices(["text", "json"]))
     )
-    .addHelpText("after", "\nNothing is pushed to the base branch and nothing is merged: the change goes to a branch named 0/fix-<id>, and running it again updates the same pull request.\nIn the macOS workbench, --test commands run in an offline SmolVM snapshot. Otherwise, without --sandbox they run on this machine with your privileges. With --sandbox docker they run in a container with no network, limited memory, CPU and processes, a copy of the work tree and none of your environment variables; the pull request says so only when every check passed there.\nA pull request is a draft when a check failed or when no --test ran; --ready opens it ready in the second case.\nExit codes: 0 a change was committed and no --test check failed (with no --test, 0 does not mean the change was checked; see the draft rule above), 1 no change, a failed check or a failed thread, 2 usage error, 3 stopped at the budget or time limit.")
+    .addHelpText("after", "\nNothing is pushed to the base branch and nothing is merged: the change goes to a branch named 0/fix-<id>, and running it again updates the same pull request.\nIn the macOS workbench, --test commands run in an offline SmolVM snapshot. Otherwise, without --sandbox they run on this machine with your privileges. With --sandbox docker they run in a container with no network, limited memory, CPU and processes, a copy of the work tree and none of your environment variables; the pull request says so only when every check passed there.\nA pull request is a draft when a check failed or when no --test ran; --ready opens it ready in the second case, --draft always opens a draft.\nExit codes: 0 a change was committed and no --test check failed (with no --test, 0 does not mean the change was checked; see the draft rule above), 1 no change, a failed check or a failed thread, 2 usage error, 3 stopped at the budget or time limit.")
     .action(async (finding: string, options: FixOptions, command: Command) => {
       const cancellation = new AbortController();
       const interrupt = trapInterrupts(undefined, () => cancellation.abort());

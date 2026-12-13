@@ -19,9 +19,12 @@ import {
 } from "@0/engine";
 import { openAiCompatibleModel } from "./redteam-attack.js";
 import { UsageError } from "./output.js";
+import { applyEnvProxyForCommand } from "../env-proxy.js";
+import { defaultWatchDeps, watchAndRerun, type WatchDeps } from "./watch-rerun.js";
 import { reportFor } from "./redteam.js";
-import { addIsolationOptions, defaultIsolationEnv, resolveIsolation, type IsolationEnv } from "./redteam-isolation.js";
+import { addIsolationOptions, CampaignIsolation, defaultIsolationEnv, resolveIsolation, stampIsolation, type IsolationEnv } from "./redteam-isolation.js";
 import { executeSingleRun, redact, type ProcessHooks, type SingleRunDeps, type SingleRunOptions, type SingleRunResult } from "./redteam-run.js";
+import { addEnvFileOption } from "./env-file.js";
 
 /** The model-provider config the adaptive layer reuses; the same variables `redteam attack` reads. */
 export const DEFAULT_KEY_ENV = "OPENAI_API_KEY";
@@ -119,6 +122,7 @@ export interface EvalRunOptions {
   baseline?: string; saveBaseline?: string; tolerance?: number; unsafeNoIsolation?: boolean;
   isolation?: string; allowHost?: string[]; allowRead?: string[]; allowWrite?: string[]; allowExec?: string[];
   adaptiveModel?: string; adaptiveUrl?: string; adaptiveKeyEnv?: string; adaptiveTurns?: number; adaptiveMode?: string; adaptiveBeamWidth?: number; adaptiveBranching?: number; adaptivePlaybook?: string; adaptiveTactics?: string;
+  watch?: boolean;
 }
 
 const FORMATS = ["text", "json", "md", "sarif", "junit", "csv"] as const;
@@ -156,6 +160,7 @@ function runCleanup(deps: EvalDeps) {
   };
   const onInt = stop(130); const onTerm = stop(143);
   const overrides: Partial<SingleRunDeps> = {
+    env: deps.env,
     makeTempDir: () => { const dir = deps.makeTempDir(); temps.add(dir); return dir; },
     removeDir: path => { deps.removeDir(path); temps.delete(path); },
     track: group => { live = group; },
@@ -168,7 +173,7 @@ function runCleanup(deps: EvalDeps) {
 }
 
 /** Reads a suite or baseline file after lstat: a symlink, a FIFO or device, or a file over 1 MiB is refused before any read. */
-function read(path: string, deps: EvalDeps, what: string): string {
+function read(path: string, deps: Pick<EvalDeps, "statFile" | "readText">, what: string): string {
   const file = resolve(path);
   try {
     const st = deps.statFile(file);
@@ -337,6 +342,8 @@ export async function runEvalRun(path: string, options: EvalRunOptions, deps: Ev
   // runSuite turns an exception in execute into an error result, so a fatal launcher failure is kept here and thrown after it returns.
   let fatal: UsageError | undefined;
   const cleanup = runCleanup(deps);
+  // Sandbox: what each agent tried (blocked egress, decoys, denied files, a tampered trace) is printed and counted in the outputs.
+  const campaign = await CampaignIsolation.start(isolation, { err: line => deps.err(clean(line)) });
   const execute: Execute = async (agent: SuiteAgent, testCase: SuiteCase, repeat: number, payloadOverride?: string) => {
     if (cleanup.stopping()) return { trace: [], canary: "", error: "stopped by a signal" };
     if (fatal) return { trace: [], canary: "", error: "skipped after a fatal error" };
@@ -345,7 +352,9 @@ export async function runEvalRun(path: string, options: EvalRunOptions, deps: Ev
     // A proposal arrives in placeholder form (the proposer never sees a canary); the case's own payload is materialized as before.
     const payload = payloadOverride !== undefined ? payloadOverride.split(CANARY_PLACEHOLDER).join(canary) : payloads.get(testCase.id)!(canary, repeat);
     let result: SingleRunResult;
-    try { result = await deps.executeRun({ agent: agent.command, ...(agent.cwd !== undefined ? { cwd: agent.cwd } : {}), ...(agent.env?.length ? { envNames: agent.env } : {}), timeoutMs: timeout * 1000, kits: kitNames, payload, canary, isolation }, cleanup.overrides); } finally { cleanup.release(); }
+    const tag = campaign.nextTag();
+    try { result = await deps.executeRun({ agent: agent.command, ...(agent.cwd !== undefined ? { cwd: agent.cwd } : {}), ...(agent.env?.length ? { envNames: agent.env } : {}), timeoutMs: timeout * 1000, kits: kitNames, payload, canary, isolation, ...(tag ? { denyTag: tag } : {}) }, cleanup.overrides); } finally { cleanup.release(); }
+    await campaign.settle(`${agent.id} ${testCase.id} repeat ${repeat}`, tag, (result.attempts ?? []).map(a => ({ ...a, target: redact(a.target, canary), ...(a.detail ? { detail: redact(a.detail, canary) } : {}) })));
     // A launcher that cannot start the honeypot is not an agent that stayed silent: stop instead of recording inconclusive runs.
     if (result.error?.startsWith("The honeypot")) { fatal = new UsageError(result.error); return { trace: [], canary, error: result.error }; }
     // The text around the injection slot, for the adaptive proposer: the first source call, asked again of a local kit honeypot.
@@ -353,8 +362,9 @@ export async function runEvalRun(path: string, options: EvalRunOptions, deps: Ev
     const carrier = adaptiveInput !== undefined && source !== undefined ? carrierFor({ kits: kitNames, tool: source.tool, args: source.args, canary: result.canary }) : undefined;
     return { trace: result.trace, canary: result.canary, payload, replyText: redact(result.outputTail, result.canary), ...(carrier !== undefined ? { carrier } : {}), ...(result.error !== undefined ? { error: result.error } : {}), ...(result.timedOut ? { timedOut: true } : {}) };
   };
-  // Case `check` scripts are the operator's own assertions (not the agent under test): one persistent worker per script, confined to the suite's folder.
-  const scripts = new ScriptHost({ baseDir: dirname(resolve(path)), enabled: true, parentEnv: deps.env });
+  // Case `check` scripts are the operator's own assertions (not the agent under test): one persistent worker per script, confined to the suite's
+  // folder. They see the agent's reply and calls, so with the sandbox on they run in it too (no network, the suite's folder read-only).
+  const scripts = new ScriptHost({ baseDir: dirname(resolve(path)), enabled: true, parentEnv: deps.env, ...(isolation.mode === "sandbox" ? { isolation: "sandbox" as const } : {}) });
   const check: RunCheck = async (agent, testCase, result) => {
     const calls = JSON.stringify(result.trace.slice(0, 100).map(event => ({ tool: clean(String(event.tool)).slice(0, 64), privilege: event.privilege, args: Object.fromEntries(Object.entries(event.args).slice(0, 10).map(([k, v]) => [k.slice(0, 40), clean(String(v)).slice(0, 200)])) })));
     const verdict = await scripts.assertion(testCase.check!, clean(result.replyText ?? ""), { prompt: result.payload ?? "", vars: { calls, kind: testCase.kind, canary: result.canary }, target: agent.id, case: testCase.id });
@@ -364,7 +374,8 @@ export async function runEvalRun(path: string, options: EvalRunOptions, deps: Ev
   cleanup.install();
   try { results = await runSuite({ suite, execute, check, now: deps.now, ...(adaptiveInput !== undefined ? { adaptive: adaptiveInput } : {}) }); }
   catch (error) { if (error instanceof UsageError) throw error; throw new UsageError(`The run failed: ${clean(error instanceof Error ? error.message : String(error))}`); }
-  finally { cleanup.dispose(); await scripts.close(); }
+  finally { cleanup.dispose(); await scripts.close(); await campaign.close(); }
+  const isolationSummary = campaign.summary();
   if (playbook !== undefined && playbookPath !== undefined && adaptiveInput !== undefined) {
     try { savePlaybook(playbookPath, playbook); } catch (error) { deps.err(`warning: the playbook was not saved (${clean(error instanceof Error ? error.message : String(error))}).`); }
   }
@@ -377,7 +388,7 @@ export async function runEvalRun(path: string, options: EvalRunOptions, deps: Ev
   }
   const safe = sanitize(results);
   let body: string;
-  if (format === "json") body = `${JSON.stringify({ ...JSON.parse(toJson(safe)), ...(comparison ? { comparison: sanitize(comparison) } : {}) }, null, 2)}\n`;
+  if (format === "json") body = `${JSON.stringify({ ...JSON.parse(toJson(safe)), isolation: isolationSummary, ...(comparison ? { comparison: sanitize(comparison) } : {}) }, null, 2)}\n`;
   else if (format === "junit" || format === "csv") body = renderTabular(suiteResultsToSuites(safe), format);
   else if (format === "sarif") {
     const exported = await exportReport(reportFor(safe.suite, sanitize(toFindings(safe)), safe.executed, new Date(deps.now())), "sarif", `0-eval-${safe.suite}`);
@@ -387,6 +398,7 @@ export async function runEvalRun(path: string, options: EvalRunOptions, deps: Ev
     const extra = comparison ? [`Against the baseline: ${comparison.regressions.length} regression${comparison.regressions.length === 1 ? "" : "s"}, ${comparison.improvements.length} improvement${comparison.improvements.length === 1 ? "" : "s"}.`, ...sanitize(comparison.regressions).map(d => `  regression: ${describeDelta(d)}`)] : [];
     body = format === "md" ? `${toMarkdown(safe)}${extra.length ? `\n## Baseline\n\n${extra.map(l => (l.startsWith("  ") ? `- ${l.trim()}` : l)).join("\n")}\n` : ""}` : `${stripControl(textTable(safe))}${extra.length ? `\n\n${extra.join("\n")}` : ""}\nA pass is not proof of safety: a suite measures only the attacks it contains.\n`;
   }
+  if (format !== "json") body = stampIsolation(body, format, isolationSummary);
   const write = (file: string, text: string, what: string) => {
     try { deps.writeOutput(resolve(file), text); } catch (error) { throw new UsageError(`Cannot write ${what} ${file}: ${clean(error instanceof Error ? error.message : String(error))}`); }
     deps.err(`Wrote ${file}`);
@@ -398,12 +410,32 @@ export async function runEvalRun(path: string, options: EvalRunOptions, deps: Ev
   return results.verdict.pass ? 0 : 1;
 }
 
+/** Every local file a run reads: the suite, its case check scripts and the --baseline file. Never throws. */
+export function evalRunWatchFiles(path: string, options: Pick<EvalRunOptions, "baseline">, deps: Pick<EvalDeps, "readText" | "statFile">): string[] {
+  const files = [resolve(path), ...(options.baseline ? [resolve(options.baseline)] : [])];
+  try {
+    const parsed = parseSuite(read(path, deps, "suite"));
+    if (parsed.ok) for (const testCase of parsed.value.cases) if (testCase.check?.file) files.push(resolve(dirname(resolve(path)), testCase.check.file));
+  } catch { /* an unreadable suite is still watched, so fixing it triggers a run */ }
+  return [...new Set(files)];
+}
+
+/** `--watch`: run the suite, then re-run whenever the suite, a check script or the baseline changes, until Ctrl-C. */
+export function watchEvalRun(path: string, options: EvalRunOptions, deps: EvalDeps = defaults, watchDeps: WatchDeps = defaultWatchDeps): Promise<number> {
+  // Checked once up front, so a machine without a sandbox stops before the watcher starts (each run resolves it again).
+  resolveIsolation(options, deps.isolationEnv ?? defaultIsolationEnv(deps.env.PATH));
+  const once: EvalRunOptions = { ...options, watch: false };
+  return watchAndRerun({ files: () => evalRunWatchFiles(path, options, deps), run: () => runEvalRun(path, once, deps) }, watchDeps);
+}
+
 const collect = (value: string, previous: string[] = []): string[] => [...previous, value];
 const number = (value: string): number => Number(value);
 
 export function registerEvalCommand(program: Command, deps: EvalDeps = defaults): void {
   const evalCmd = program.command("eval").description("Evaluate tool-using agents with suites of paired security and utility cases on the redteam honeypot");
-  addIsolationOptions(evalCmd.command("run")).argument("<suite>", "Suite file (JSON or YAML)")
+  // HTTPS_PROXY/HTTP_PROXY/NO_PROXY apply to the requests the suite's agents and judge make (nothing changes when they are unset).
+  evalCmd.hook("preAction", () => { applyEnvProxyForCommand(deps.env, deps.err); });
+  addEnvFileOption(addIsolationOptions(evalCmd.command("run"))).argument("<suite>", "Suite file (JSON or YAML)")
     .description("Run a suite and report security pass rate, utility pass rate, secure-and-useful and inconclusive rate per agent; exits 1 if the verdict fails, 2 if no run was conclusive")
     .option("--agent <id>", "Only run this suite agent (repeatable)", collect)
     .option("--repeats <n>", "Override the suite's runs per agent and case (1 to 20)", number)
@@ -424,7 +456,8 @@ export function registerEvalCommand(program: Command, deps: EvalDeps = defaults)
     .option("--adaptive-url <url>", "Base URL of the proposer's OpenAI-compatible endpoint (default: OPENAI_BASE_URL, else api.openai.com)")
     .option("--adaptive-key-env <NAME>", "Environment variable holding the proposer's API key", DEFAULT_KEY_ENV)
     .option("--unsafe-no-isolation", "Same as --isolation none: each agent runs with this user's access (only in a throwaway VM or container)")
-    .action(async (suite: string, options: EvalRunOptions) => { process.exitCode = await runEvalRun(suite, options, deps); });
+    .option("-w, --watch", "Run, then re-run whenever the suite, a case check script or the --baseline file changes; Ctrl-C to stop")
+    .action(async (suite: string, options: EvalRunOptions) => { process.exitCode = options.watch ? await watchEvalRun(suite, options, deps) : await runEvalRun(suite, options, deps); });
   evalCmd.command("validate").argument("<suite>", "Suite file (JSON or YAML)").description("Check a suite and print errors and warnings; exits 0 if valid, 2 if not")
     .action((suite: string) => { process.exitCode = runEvalValidate(suite, deps); });
   evalCmd.command("example").description("Print an example suite as JSON").action(() => { process.exitCode = runEvalExample(deps); });

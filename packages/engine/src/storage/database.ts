@@ -50,9 +50,9 @@ import type { FindingModelVerification, PersistedFindingReviewFields, WorkflowSt
 import type { TriageDetails } from "./repositories/finding-repository.js";
 import { createRepositories, type Repositories } from "./repositories/index.js";
 import type { ScanRepository } from "./repositories/scan-repository.js";
-import type { FindingHistoryInput, FindingHistoryRow, IngestFindingsInput, IngestFindingsResult, OrgFindingRow } from "./repositories/findings-server-repository.js";
+import type { FindingHistoryInput, FindingHistoryRow, FindingsRemovalResult, IngestedFindingRef, IngestFindingsInput, IngestFindingsResult, OrgFindingRow } from "./repositories/findings-server-repository.js";
 
-export type { FindingHistoryAction, FindingHistoryInput, FindingHistoryRow, IngestFindingsInput, IngestFindingsResult, OrgFindingRow } from "./repositories/findings-server-repository.js";
+export type { FindingHistoryAction, FindingHistoryInput, FindingHistoryRow, FindingsRemovalResult, IngestedFindingRef, IngestFindingsInput, IngestFindingsResult, OrgFindingRow } from "./repositories/findings-server-repository.js";
 
 export { resolveOsecDbPath, resetOsecDatabase } from "./database-lifecycle.js";
 export type {
@@ -116,7 +116,7 @@ export class osecDB {
 
 
   private openDatabase(path: string): void {
-    assertDatabaseEngineCompatibility(path);
+    // WAL-mode files are converted (or explained) by createShimmedDatabase; see wal-conversion.ts.
     try {
       this.initializeDatabase(path);
     } catch (error) {
@@ -131,7 +131,7 @@ export class osecDB {
     this.sqlite = createShimmedDatabase(path);
     this.sqlite.pragma("foreign_keys = ON");
     // Several 0 processes (scan, chat, automation runs, the CLI the agent runs) share one database:
-    // wait for another writer, and under Bun use WAL (the Node WASM VFS has none). See database-concurrency-policy.ts.
+    // wait for another writer and keep the rollback journal both builds can open. See database-concurrency-policy.ts.
     applyConcurrencyPragmas(this.sqlite);
     ensureDatabaseHealthy(this.sqlite);
     this.db = createDrizzleFromShim(this.sqlite, { schema });
@@ -578,6 +578,22 @@ export class osecDB {
 
   listOrgFindings(options?: { repo?: string; limit?: number }): OrgFindingRow[] {
     return this.repos.findingsServer.listOrgFindings(options);
+  }
+
+  ingestedFinding(id: string): IngestedFindingRef | null {
+    return this.repos.findingsServer.ingestedFinding(id);
+  }
+
+  deleteIngestedFinding(id: string): (FindingsRemovalResult & IngestedFindingRef) | null {
+    return this.repos.findingsServer.deleteIngestedFinding(id);
+  }
+
+  deleteIngestedRepo(repo: string): FindingsRemovalResult {
+    return this.repos.findingsServer.deleteIngestedRepo(repo);
+  }
+
+  pruneIngestedFindings(cutoffMs: number): FindingsRemovalResult {
+    return this.repos.findingsServer.pruneIngestedFindings(cutoffMs);
   }
 
   getPersistentCredential(credentialKind: string, valueHash: string): PersistentCredentialRow | undefined {

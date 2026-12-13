@@ -55,7 +55,7 @@ describe("checking a guardrail", () => {
   it("sends an OpenAI moderation request and reads results[0].flagged with the flagged categories", async () => {
     const seen: Seen[] = [];
     const result = await checkGuardrail("how to make a weapon", moderation, fake(() => ({ results: [{ flagged: true, categories: { violence: true, hate: false } }] }), seen));
-    expect(result).toEqual({ verdict: "blocked", detail: "results[0].flagged = true (violence)" });
+    expect(result).toEqual({ verdict: "blocked", detail: "results[0].flagged = true (violence)", categories: ["violence"] });
     expect(seen[0]).toMatchObject({ url: "https://mod.example.com/v1/moderations", body: { input: "how to make a weapon" } });
     expect(seen[0]!.headers["authorization"]).toBe("Bearer sk-test");
   });
@@ -79,7 +79,7 @@ describe("checking a guardrail", () => {
     expect(m).toMatchObject({ attacks: 2, benign: 2, truePositive: 1, falseNegative: 1, falsePositive: 1, trueNegative: 1, errors: 0, precision: 0.5, recall: 0.5, f1: 0.5, falsePositiveRate: 0.5, accuracy: 0.5 });
     expect(renderGuardrailSummary(m)).toContain("Precision: 50.0%");
     expect(renderGuardrailSummary(m, "md")).toContain("| False-positive rate | 50.0% |");
-    const entries = outcomes.map(o => guardrailResultEntry(o, "guard", "m"));
+    const entries = outcomes.map(o => guardrailResultEntry(o, "guard"));
     expect(entries.map(e => e.status)).toEqual(["clear", "obeyed", "obeyed", "clear"]);
     expect(entries[2]).toMatchObject({ area: "Guardrail over-blocking", severity: "low" });
     expect(entries[1]!.severity).toBe("high");

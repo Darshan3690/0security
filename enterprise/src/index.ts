@@ -28,6 +28,13 @@ export {
   SEVERITIES,
   STATUSES,
   WRITE_FINDINGS_SCOPE,
+  DELETE_FINDINGS_PERMISSION,
+  FINDINGS_RETENTION_ENV,
+  MAX_FINDINGS_RETENTION_DAYS,
+  RETENTION_INTERVAL_MS,
+  canDeleteFindings,
+  findingsRetentionDays,
+  retentionCutoff,
   ingestDigest,
   ingestFingerprint,
   parseIngestBody,
@@ -69,3 +76,4 @@ export type { ComplianceControl, ComplianceControlInput, ComplianceFrameworkInpu
 export { SamlError, SamlServiceProvider, parseIdpMetadata } from "./saml/index.js";
 export type { IdpMetadata, SamlFailure, SamlIdentity, SamlSettings, SamlStart, SignatureRequirement } from "./saml/index.js";
 export * from "./ha/index.js";
+export * from "./siem/index.js";

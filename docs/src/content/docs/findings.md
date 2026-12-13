@@ -306,6 +306,28 @@ Workers speed up a scan only until the provider's quota is reached. Workers on o
 
 Figures change and depend on your tier, so this page gives none. Raise `--workers` only while no batch fails on a rate limit.
 
+### Workers in other processes or on other machines (`--join`)
+
+A scan run with `--serve-ledger` (or `--workers <n>`) is the coordinator: it owns the ledger and its console serves the claim, lease and result routes. Another process or machine joins it with a checkout of the same commit:
+
+```bash
+# on the coordinator
+0security scan ./repo --batches on --serve-ledger --budget 20
+# scan scan-1a2b3c4d: ...
+
+# on each worker, at the coordinator's commit
+export ZERO_LEDGER_TOKEN=<the coordinator console's control token>
+0security scan ./repo --join http://127.0.0.1:4000 --scan-id scan-1a2b3c4d
+```
+
+- A worker claims one batch at a time, runs it with the same batch runner as the coordinator, renews its lease every 60 seconds and sends back the outcome, cost and the ids and paths of what it found. It never opens the coordinator's database.
+- The coordinator owns the budget: each claim carries a share of what is left of the coordinator's `--budget`, after the shares in flight. A worker's own `--budget` does not add money. A worker stops when the coordinator says the money is used up or nothing is left to claim.
+- A worker that dies stops renewing. Its lease lapses (17 minutes after the last renewal: the default batch time limit of 900 seconds plus 120) and the batch goes back to pending for the next claim; the lapse counts as a failed attempt of its units.
+- A worker on a different git `HEAD` is refused before it claims anything (exit 2). Uncommitted changes are reviewed as they are on disk, with a warning.
+- The token: `ZERO_LEDGER_TOKEN`, or, for a console on the same machine at the `--join` address, found without it. Plain `http://` to another machine needs `--allow-insecure-http`.
+- `--join` cannot be combined with `--serve-ledger`, `--workers`, `--resume`, `--rescan`, `--passes`, `--diff`, `--engine-url` or `--computer`. Exit 3 when a claimed batch was not reviewed or the worker stopped on time, budget or an interrupt.
+- Limit: the coordinator's report reads each thread's findings from its own console. A worker on the same machine that uses the same console shares them. A worker on another machine sends only finding ids and paths, so read its full findings on its own console (or `findings upload` them) until the coordinator merges uploaded findings.
+
 The console and workers a scan starts belong to it, in their own process groups. On SIGINT, SIGTERM or SIGHUP, or on exit, the scan sends SIGTERM, then SIGKILL after 3 seconds, and waits up to 10 seconds for the groups to empty. A batched scan cancels its threads, writes the partial report as `interrupted` and prints the `--resume` command. A second signal sends SIGKILL at once. A console you started yourself is not touched.
 
 One scan runs in one process. To split an audit across machines, scan one folder per machine, each with its own `HOME` (so no two processes share a findings database), and read the reports separately; each states its own coverage and no report covers the whole codebase. Never run two processes with `--resume` on one scan. A shared ledger across machines is not built; see the [design note](https://github.com/0sec-labs/0security/blob/main/docs/design/scan-concurrency.md).
@@ -419,7 +441,15 @@ Repeat the fetch with `p=2` and so on while `paging.total` is larger. Severities
 
 Each finding is one package and one advisory, with severity, fixed version and lockfile. A malicious package is critical. The fix raises the package to the lowest fixed version in the manifest, never lowers a version, and refreshes the lockfile with your package manager when installed. It changes nothing else. When no change is possible or the advisory names no fixed version, no pull request opens; an advisory note is printed (and is `advisory` in `--format json`).
 
-For Maven or Gradle, `sbom generate --resolve --allow-build-tools` resolves transitive packages. It runs your `mvn` or `gradle`, which evaluates the project's build, so it asks first; see [sbom generate](/commands/#resolve-maven-and-gradle-dependencies). A Maven fix edits the version where it is set (pom, property or `dependencyManagement`); Gradle, the version catalog or a literal. When the repository sets the version, the edit needs no model and the pull request says so. When it comes from a parent POM or BOM outside the repository, a variable, a range or a transitive package, a model makes the change with the `java-dependency-fix` skill; check it with `--test "mvn -q test"`.
+For Maven or Gradle, `sbom generate --resolve --allow-build-tools` resolves transitive packages. It runs your `mvn` or `gradle`, which evaluates the project's build, so it asks first; see [sbom generate](/commands/#resolve-maven-and-gradle-dependencies). A Maven or Gradle fix needs no model when the repository sets the version, and the pull request says so:
+
+- A declared version is edited where it is set: a literal, a property, a `dependencyManagement` entry (including one in a BOM module of the repository), a Gradle literal or a version catalog entry.
+- A transitive package (declared nowhere in the repository) is pinned: Maven gets a `dependencyManagement` entry in the root `pom.xml`, Gradle a `constraints {}` entry in each build file that declares `implementation` or `api` dependencies. No direct dependency is added.
+- When the advisory names no fixed version, nothing is changed, no model is asked and no pull request opens; the advisory note says what to do instead.
+
+When the version comes from a parent POM or BOM outside the repository, a variable or a range, a model makes the change with the `java-dependency-fix` skill; check it with `--test "mvn -q test"`.
+
+After a direct edit, the build tool confirms it took effect wherever your checks run (with `--test` or `--sandbox`; nothing extra runs without them): 0 runs `mvn dependency:tree` (dependency plugin 3.8.1) or `gradle dependencies` for each project, and every resolved version of the package must be the fixed version or newer. Existing `gradle.lockfile` files are refreshed with `--write-locks` first and committed with the edit. If the build still resolves the old version, for example because a module does not inherit the root POM or an imported BOM wins, nothing is committed, no pull request opens and the advisory note gives the reason. If the check cannot run (no network, the tool fails), it counts as a failed check and the pull request is a draft. With `--sandbox-setup` or `--sandbox-profile java`, the build resolves once with the network on before your setup, and the check runs again with the network off before the tests. Without a check, the pull request says the resolved version was not checked.
 
 To estimate whether your code calls the vulnerable part, run the experimental `dependency-reachability` skill with the advisories as context:
 
@@ -552,7 +582,7 @@ The first run pulls the image if it is not local; a full Docker VM disk makes th
 Limits:
 
 - The sandbox is Docker's isolation; a flaw in Docker is outside it.
-- Setup, canary and offline test were run on a one-module Maven project with a JUnit 5 test on Docker through Colima. Gradle, multi-module builds and private registries were not run.
+- Setup, canary and offline test were run on a one-module Maven project with a JUnit 5 test on Docker through Colima. A transitive pin on a three-module Maven reactor with an in-repository BOM was run end to end with `--sandbox-profile java` on Docker (online resolve, setup, canary, offline resolution check, offline `verify`). Gradle in a sandbox and private registries were not run; the Gradle constraint and lockfile refresh were run with real Gradle 9 on this machine.
 - Disk use inside the container is not limited. Files the checks write are not in the commit. Private-repository credentials are not passed in.
 - `--sandbox smolvm` runs checks in an offline microVM on a Linux KVM host with the operator-approved image (`ZERO_SMOLVM_IMAGE`) and takes no `--sandbox-image`, `--sandbox-network` or `--sandbox-setup`.
 - `findings burndown` does not take `--sandbox`.
@@ -565,7 +595,7 @@ Each scan, fix and verify run records cost, duration and counts on your machine.
 0security findings metrics --since 7d
 ```
 
-`--refresh-host --repo <checkout>` reads the current pull request state and CI for up to 20 recorded pull requests (no host writes; `--bitbucket-url` for Data Center). Add `--command fix`, `--by week` or `--by model`; export with `--format json`, or `csv` with `--by` ([details](/commands/#findings-metrics)). Default budget and model per workflow: [settings file](/configuration/#set-a-budget-and-model-per-workflow).
+`--refresh-host --repo <checkout>` reads the current pull request state and CI for up to 20 recorded pull requests (no host writes; `--bitbucket-url` for Data Center). Add `--command fix`, `--by week`, `--by model` or `--by repository`; export with `--format json`, or `csv` with `--by` ([details](/commands/#findings-metrics)). Default budget and model per workflow: [settings file](/configuration/#set-a-budget-and-model-per-workflow).
 
 ## Export and share
 

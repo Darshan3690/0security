@@ -1,13 +1,16 @@
 // POST /api/v1/findings/ingest: the shared findings server's one write route. A CI job or another machine sends a
 // SARIF 2.1.0 log or the findings JSON that `0 scan --format json` writes; the server stores it once per upload and
-// once per finding, labelled with the repository and source.
+// once per finding, labelled with the repository and source. Every text of a finding passes the engine's secret redactor
+// before anything is fingerprinted or stored, so a key a scanner quoted in a snippet never lands in the database.
 import type { IncomingMessage } from "node:http";
 import { createHash } from "node:crypto";
-import { locationLabel, normalizeAttackCategory, parseSarif, type Finding } from "@0/engine/shared";
+import { redactLogText } from "@0/engine";
+import { locationLabel, normalizeAttackCategory, parseSarif, redactEvidence, type Finding } from "@0/engine/shared";
 import type { IngestFindingsResult } from "@0/engine/storage";
 import { FindingsAccessError } from "./findings-access-tokens.js";
 import { WebRequestError } from "./dashboard-http.js";
 import { findingsServiceFor } from "./findings-service.js";
+import { emitFindingsCreated, emitSeverityChanges } from "./outbound-webhook-events.js";
 import {
   INGEST_LIMITS, IngestError, findingsServerMessage, hasFindingsServer, ingestDigest, ingestFingerprint, parseIngestBody, parseIngestLabels,
 } from "../findings-server-bridge.js";
@@ -15,7 +18,14 @@ import {
 const SEVERITIES = ["critical", "high", "medium", "low", "info"] as const;
 type Severity = (typeof SEVERITIES)[number];
 const sha = (value: string): string => createHash("sha256").update(value).digest("hex");
-const str = (value: unknown, max: number): string => (typeof value === "string" ? value : "").slice(0, max);
+/**
+ * Text with secrets taken out: known key and token shapes, credential assignments, connection-string passwords, auth headers
+ * and secret-looking URL parameters. Redacted before it is cut to length, so a cap never leaves part of a key behind.
+ */
+export function redactFindingText(text: string): string {
+  return text ? redactEvidence(redactLogText(text)) : "";
+}
+const str = (value: unknown, max: number): string => redactFindingText(typeof value === "string" ? value : "").slice(0, max);
 
 /** Read a request body as text, refusing more than `maxBytes`. */
 export function readBodyText(req: IncomingMessage, maxBytes: number): Promise<string> {
@@ -43,12 +53,13 @@ function fromSarif(text: string, repo: string, now: number): Finding[] {
   try { parsed = parseSarif(text); } catch (error) { throw new IngestError(error instanceof Error ? error.message : "The SARIF log could not be read."); }
   const seen = new Set<string>();
   const findings: Finding[] = [];
-  for (const item of parsed.findings) {
+  for (const raw of parsed.findings) {
+    const item = { ...raw, title: redactFindingText(raw.title), description: redactFindingText(raw.description), ...(raw.snippet !== undefined ? { snippet: redactFindingText(raw.snippet) } : {}), ...(raw.endpoint ? { endpoint: redactFindingText(raw.endpoint) } : {}) };
     // Stable when lines move: the rule, the file and what the code says, not where it sits.
     const fingerprint = ingestFingerprint(repo, [item.tool, item.ruleId, item.path ?? "", `${item.method ?? ""} ${item.endpoint ?? ""}`, (item.snippet ?? item.description).replace(/\s+/g, " ").trim().slice(0, 300)].join("\n"));
     if (seen.has(fingerprint)) continue;
     seen.add(fingerprint);
-    const where = locationLabel(item);
+    const where = redactFindingText(locationLabel(item));
     findings.push({
       id: `fx-${fingerprint.slice(3)}-${sha(`${now}${findings.length}`).slice(0, 8)}`, fingerprint, templateId: `${item.tool}/${item.ruleId}`, title: item.title, description: item.description,
       category: item.category, severity: item.severity, tool: item.tool,
@@ -124,5 +135,11 @@ export async function handleFindingsIngest(req: Pick<IncomingMessage, "headers" 
     scanId: `fx-${digest}`, digest, repo: labels.repo, source: labels.source, ...(labels.ref ? { ref: labels.ref } : {}), ...(labels.commit ? { commit: labels.commit } : {}),
     actor: `key:${credential.name}`, format: parsed.format, findings, coverageScope,
   }));
-  return { status: result.alreadyImported ? 200 : 201, data: { ...result, repo: labels.repo, source: labels.source, format: parsed.format } };
+  const { createdFingerprints = [], severityChanges = [], ...counts } = result;
+  // Outbound webhooks (off unless a subscription wants these events): new findings, and severities this upload changed.
+  const meta = { repo: labels.repo, source: labels.source, actor: `key:${credential.name}` };
+  const byFingerprint = new Map(findings.map(finding => [finding.fingerprint!, finding] as const));
+  emitFindingsCreated(createdFingerprints.map(fingerprint => byFingerprint.get(fingerprint)).filter((finding): finding is Finding => Boolean(finding)), meta);
+  emitSeverityChanges(severityChanges.flatMap(change => { const finding = byFingerprint.get(change.fingerprint); return finding ? [{ finding, from: change.from }] : []; }), meta);
+  return { status: result.alreadyImported ? 200 : 201, data: { ...counts, repo: labels.repo, source: labels.source, format: parsed.format } };
 }
