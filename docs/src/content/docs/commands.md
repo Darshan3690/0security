@@ -1731,10 +1731,11 @@ Turns the result file written by `redteam run --config` into one self-contained 
 0security redteam compliance [options] <results>
 ```
 
-Writes a control-by-control evidence folder for one framework preset from the result file of `redteam run --config`. Each control gets a verdict: fail when a mapped test was obeyed, pass when every mapped test that ran was conclusive and clear, inconclusive, not run, or gap when the catalog has no test for it. The folder also lists the mapped generators, the result ids, the mapping rationale and notes, the framework source and verification state, a SHA-256 of the mapping and the run metadata. It holds `compliance.json`, `compliance.md`, a self-contained `compliance.html` and a copy of `results.json`; `--format` picks which report files to write (a comma list of json, md, html and csv), and `--format csv` (or `json,md,html,csv`) adds `compliance.csv`, one row per control with its verdict, counts, mapped, ran and not-run generators and the failing result ids, every cell safe against spreadsheet formula injection. A signature covers exactly the files written. With `--sign` it adds `evidence.dsse.json`, which `0security evidence verify` checks offline without a license. The folder states the mapping disclaimer: it is evidence for an auditor, not a conformity claim. Needs an enterprise license with the `evidence-signing` entitlement. The free `redteam report` keeps its per-control table. No network call. Frameworks from a signed pack in `ZERO_FRAMEWORK_PACKS` (an organisation's own control lists; `framework-packs` entitlement) are accepted like built-in ids.
+Writes a control-by-control evidence folder for one framework preset from the result file of `redteam run --config`. Each control gets a verdict: fail when a mapped test was obeyed, pass when every mapped test that ran was conclusive and clear, inconclusive, not run, or gap when the catalog has no test for it. The folder also lists the mapped generators, the result ids, the mapping rationale and notes, the framework source and verification state, a SHA-256 of the mapping and the run metadata. It holds `compliance.json`, `compliance.md`, a self-contained `compliance.html` and a copy of `results.json`; `--format` picks which report files to write (a comma list of json, md, html and csv), and `--format csv` (or `json,md,html,csv`) adds `compliance.csv`, one row per control with its verdict, counts, mapped, ran and not-run generators and the failing result ids, every cell safe against spreadsheet formula injection. A signature covers exactly the files written. With `--sign` it adds `evidence.dsse.json`, which `0security evidence verify` checks offline without a license. The folder states the mapping disclaimer: it is evidence for an auditor, not a conformity claim. Needs an enterprise license with the `evidence-signing` entitlement. The free `redteam report` keeps its per-control table. No network call, unless `--countersign <run-id>` is given: then the signed `evidence.dsse.json` (file names and SHA-256 digests only, never the report, results or replies) goes to the hub the run was uploaded to with `redteam run --upload` (which prints the run id), using the same `--hub-url` or `ZERO_HUB_URL` and `ZERO_FINDINGS_API_KEY`. The hub refuses a run it never received, countersigns the statement and adds a signed timestamp token naming the run; the countersigned envelope replaces `evidence.dsse.json`, and `evidence verify` still checks the folder offline with your public key or the hub's. When the hub refuses, the folder stays signed by you and the command exits 1. Frameworks from a signed pack in `ZERO_FRAMEWORK_PACKS` (an organisation's own control lists; `framework-packs` entitlement) are accepted like built-in ids.
 
 ```bash
 0security redteam compliance redteam-results.json --framework eu:ai-act -o evidence-eu-ai-act --sign evidence-key.pem
+0security redteam compliance redteam-results.json --framework owasp:llm -o evidence-owasp --sign evidence-key.pem --countersign 20261212T100000Z-abcd1234
 ```
 
 | Argument | Required | Description |
@@ -1747,6 +1748,9 @@ Writes a control-by-control evidence folder for one framework preset from the re
 | `-o, --out <folder>` **required** | — | A new or empty folder to write the evidence into |
 | `--format <list>` | `json,md,html` | Comma list of report files to write: json, md, html, csv (csv is one formula-safe row per control for spreadsheets) |
 | `--sign <key>` | — | Ed25519 private key (PEM) to sign the folder with |
+| `--countersign <run-id>` | — | With --sign: send the signature (file names and digests only) to the hub the run was uploaded to (redteam run --upload prints the run id); the hub's countersigned signature replaces evidence.dsse.json. Hub from --hub-url or ZERO_HUB_URL, key from ZERO_FINDINGS_API_KEY |
+| `--hub-url <url>` | — | With --countersign: the hub's ingest URL, such as https://hub.example.com/api/ingest (default ZERO_HUB_URL) |
+| `--allow-insecure-http` | — | With --countersign: allow a plain http:// hub URL that is not on this machine |
 
 #### redteam discover
 
@@ -4054,7 +4058,7 @@ The summary lists runs, cost, average time and counts per command. A proposed fi
 
 `--since` takes hours, days or weeks (`36h`, `7d`, `2w`) or a date. `--format json` prints the summary as JSON.
 
-`--by week` shows one row per week (starting Monday, UTC), and `--by model` one row per model. Cost per fix and the share verified in these rows come from fix runs only. `--by repository` shows one row per repository. Only fix runs that opened a pull request record one, as an opaque hash of the host origin and path (the table shows its first 12 characters), so every other run is `unassigned`. Add `--format csv` to export the rows.
+`--by week` shows one row per week (starting Monday, UTC), and `--by model` one row per model. Cost per fix and the share verified in these rows come from fix runs only. `--by repository` shows one row per repository. Local scan and verify runs use the checkout’s supported Git origin. Fix runs use the pull request URL. Both yield the same repository hash, shown as its first 12 characters. Runs without a recognized repository, including verification across multiple folders, appear under `unassigned`. Add `--format csv` to export the rows.
 
 Verify runs also record how many findings they judged true-positive. Cost per confirmed finding is the cost of those verify runs divided by that count, and is `n/a` when none was confirmed or a run has no cost receipt. Verify runs from before the count was recorded are left out.
 
@@ -4065,7 +4069,7 @@ Verify runs also record how many findings they judged true-positive. Cost per co
 | `--bitbucket-url <url>` | — | Bitbucket Data Center server base for the explicit checkout |
 | `--since <when>` | — | Only runs since then: 36h, 7d, 2w or a date such as 2026-11-01 |
 | `--command <name>` | — | Only this command: scan, fix, verify, sentinel |
-| `--by <group>` | — | One row per command, week (Monday start), model, Sentinel, trigger or repository (fix runs that opened a pull request) Choices: command, week, model, sentinel, trigger, repository. |
+| `--by <group>` | — | One row per command, week (Monday start), model, Sentinel, trigger or repository (checkout origin or fix PR) Choices: command, week, model, sentinel, trigger, repository. |
 | `--format <format>` | — | Output: text, json, or csv (with --by) Choices: text, json, csv. |
 
 #### findings rollup
