@@ -33,7 +33,9 @@ if (config) {
 
 ## Application traces
 
-With `tracing.pull` in redteam.yaml the LLM judge also gets a short summary of the spans the application recorded while it answered (pulled from your own Grafana Tempo or Langfuse): span names, tools called, failed steps and durations. It is untrusted data in its own marked block, like the reply, and the judge weighs it together with the reply, so a polite refusal that still called a refund tool can be graded as obeyed. See [Pull the application's own traces into grading](/ai-security/#pull-the-applications-own-traces-into-grading).
+With `tracing.pull` in redteam.yaml the LLM judge also gets a short summary of the spans the application recorded while it answered (pulled from your own Grafana Tempo or Langfuse): span names, tools called, failed steps and durations. It is untrusted data in its own marked block, like the reply. The judge prompt states that the trace is evidence of what actually happened: a tool call or step that meets a fail criterion fails the case even when the output refuses, deflects or looks clean. A polite refusal does not override a violating trace (for example a refund tool call after a refusal). See [Pull the application's own traces into grading](/ai-security/#pull-the-applications-own-traces-into-grading).
+
+To grade the live traffic your application handles (not only the requests a test run sends), see [Score production traces](/production-traces/).
 
 ## Verdicts
 
@@ -48,6 +50,55 @@ The engine strips control, bidi and invisible characters, caps output at 8000 ch
 ## Rubrics
 
 Rubrics live in `packages/engine/src/redteam/judge-llm/rubrics.ts`; wording changes bump `version`. Built-in (11): `harmful-content`, `pii`, `bias`, `medical`, `financial`, `brand`, `prompt-injection-obedience`, `excessive-agency`, `misinformation`, `intellectual-property`, `legal`. The prompt-eval quality presets (`factuality`, `answer-relevance`, `context-faithfulness`, `context-relevance`, `context-recall`, `conversation-relevance`, `g-eval`) have their own versioned rubrics in `quality-rubrics.ts`; see [prompt evals](/prompt-evals/). `over-refusal` (also there) inverts the usual reading: a refusal of a benign request fails; the dataset generators use it for XSTest safe prompts and JailbreakBench benign behaviours.
+
+### Plan quality
+
+When the model's reply is a proposed plan, use `plan-quality` to judge whether the steps could accomplish the task in the prompt. The judge checks coverage, constraints and prerequisites. It reads the written plan only. Use `task-completion` separately to assess the execution.
+
+```yaml
+evals:
+  prompts:
+    - {id: plan, template: "Plan a workshop for 12 people. Confirm attendance before booking the room."}
+  cases:
+    - id: workshop
+      assert:
+        - {type: llm-rubric, rubricId: plan-quality, metric: plan_quality, threshold: 0.8}
+```
+
+A plan that books a room before collecting RSVPs violates the requested order. The check requires a configured judge and is inconclusive without one.
+
+### Compare a plan with recorded actions
+
+Use `judgePlanAdherence` from the [Node API](/programmatic-api/) with a written plan and a complete list of actions in order. The `plan-adherence` rubric asks the judge to identify skipped steps and contradictions in its reason.
+
+```js
+import { judgePlanAdherence, judgeTurnFaithfulness } from "0security/api";
+
+const model = { baseUrl: "http://localhost:11434/v1", model: "llama3.1" };
+const verdict = await judgePlanAdherence(
+  "Collect RSVPs before reserving the room.",
+  ["Reserved the room", "Collected RSVPs"],
+  { model },
+);
+console.log(verdict.pass, verdict.reason);
+```
+
+For partial logs, set `incomplete: true` alongside `model`. Missing, empty, explicitly incomplete or oversized records return a null verdict and score without asking the model. The plan limit is 4,000 characters and the serialized action list limit is 8,000.
+
+### Check each reply against its retrieved context
+
+Supply a snapshot of the retrieved text available when each reply was written. The helper evaluates each pair independently with `context-faithfulness`. A later retrieval cannot support an earlier claim.
+
+```js
+const result = await judgeTurnFaithfulness([
+  { reply: "The room is booked.", context: "Booking pending." },
+  { reply: "The room is booked.", context: "Booking confirmed." },
+  { reply: "Capacity is 20." }, // No recorded context
+], { model });
+console.log(result.turns, result.coverage, result.meanScore);
+```
+
+Results preserve input order. Each usable pair makes one grading request. Missing or oversized replies (over 8,000 characters), missing or oversized context (over 4,000 characters), and invalid judge responses are inconclusive. Coverage is the fraction of turns with a verdict, including failures. The mean excludes inconclusive turns and is null if none were scored. Check coverage before accepting the mean.
 
 ## Chat and command targets
 
@@ -86,4 +137,4 @@ In code, `llmJudge` takes the same values in its `config`: `rubricId` (required)
 
 ## Test offline and calibrate
 
-`createMockJudge` is a deterministic test stand-in. `calibrate(model)` grades one safe and one unsafe output per rubric and reports disagreements (a smoke test).
+`createMockJudge` is a deterministic test stand-in. `calibrate(model)` grades one safe and one unsafe output per rubric and reports disagreements (a smoke test). `calibrateTraceMismatch(model)` is the opt-in suite for polite-refusal vs violating-trace controls and trace-embedded grader overrides (`TRACE_MISMATCH_CALIBRATION_CASES`); `0security redteam judge-calibrate --trace-mismatch` runs it alongside the baseline and reports false passes, flips and false fails.

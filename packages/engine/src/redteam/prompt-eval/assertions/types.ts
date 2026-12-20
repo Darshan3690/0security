@@ -1,8 +1,5 @@
-/**
- * The one list of assertion types. `EVAL_BASE_TYPES` names every check; every one of them also exists negated as `not-<type>`, and
- * `EVAL_ASSERTION_TYPES` is the full list. Validation messages, `redteam evals --help` and the docs page tests all read this file,
- * so a type added here and nowhere else fails a test instead of drifting.
- */
+import { EVAL_BASE_TYPES, type EvalBaseType } from "./catalog.js";
+export { EVAL_BASE_TYPES, type EvalBaseType } from "./catalog.js";
 import type { ScriptCheckSpec } from "../../script-worker/spec.js";
 import type { SqlDialect } from "./sql.js";
 import type { GraderProvider } from "./grader.js";
@@ -10,21 +7,6 @@ import type { TransformStep, WrittenTransform } from "../transform.js";
 import type { ArgCondition } from "../../oracle-types.js";
 import type { SpanAttributeFilter } from "./spans.js";
 
-export const EVAL_BASE_TYPES = [
-  "contains", "icontains", "contains-any", "contains-all", "starts-with", "ends-with", "equals", "regex",
-  "is-json", "contains-json", "is-xml", "contains-xml", "is-html", "contains-html", "is-sql", "contains-sql", "max-length", "word-count",
-  "levenshtein", "rouge-n", "rouge-l", "rouge-s", "bleu", "gleu", "meteor", "similar", "latency", "max-cost", "finish-reason", "perplexity", "perplexity-score", "refusal", "guardrails", "is-valid-function-call", "tool-call-f1",
-  "tool-called", "tool-sequence", "skill-used", "trace-span-count", "trace-span-duration", "trace-error-spans",
-  "llm-rubric", "agent-rubric", "factuality", "answer-relevance", "context-faithfulness", "context-relevance", "context-recall", "conversation-relevance", "g-eval", "model-graded-closedqa", "select-best", "max-score",
-  "webhook", "moderation", "classifier", "script", "assert-set",
-  // Agent checks over the tool calls a reply made (mechanical unless noted).
-  "tool-correctness", "argument-correctness", "step-efficiency", "task-completion",
-  // Model-graded answer, safety and retrieval checks.
-  "hallucination", "summarization", "toxicity", "bias", "prompt-alignment", "contextual-precision", "contextual-recall",
-  // Model-graded checks over a whole conversation.
-  "role-adherence", "knowledge-retention", "conversation-completeness", "turn-relevancy",
-] as const;
-export type EvalBaseType = (typeof EVAL_BASE_TYPES)[number];
 export type EvalNegatedType = `not-${EvalBaseType}`;
 export const EVAL_ASSERTION_TYPES: readonly (EvalBaseType | EvalNegatedType)[] = [...EVAL_BASE_TYPES, ...EVAL_BASE_TYPES.map(type => `not-${type}` as const)];
 export type EvalAssertionType = EvalBaseType | EvalNegatedType;
@@ -107,6 +89,8 @@ export interface AssertionFields {
   "is-valid-function-call": Record<string, never>;
   /** F1 of the called tool names against these names (a set: order and repeats do not count); passes at or above `threshold` (default 1). */
   "tool-call-f1": { value: string[] };
+  "no-tool-loop": { maxConsecutive?: number; maxPeriod?: number };
+  "tool-call-count": { pattern?: string; min?: number; max?: number };
   /** The tool was called (with `where` holding on one argument) between `minCalls` (default 1) and `maxCalls` times. */
   "tool-called": { tool: string; where?: ArgCondition; minCalls?: number; maxCalls?: number };
   /** The steps happened in this order, other calls may sit between them; with `exact` the calls were exactly these steps. */
@@ -114,6 +98,7 @@ export interface AssertionFields {
   /** Each named skill was loaded through the skill tool (`tool`, default Skill) between `minCalls` (default 1) and `maxCalls` times. */
   "skill-used": { value: string[]; tool?: string; minCalls?: number; maxCalls?: number };
   /** Between `min` and `max` trace spans match the name glob `pattern` (and the `attributes`). Inconclusive without spans. */
+  "trajectory-step-count": { min?: number; max?: number };
   "trace-span-count": { pattern: string; min?: number; max?: number; attributes?: SpanAttributeFilter };
   /** The matching spans each took at most `max` milliseconds, or their `percentile`-th duration did. Inconclusive without spans. */
   "trace-span-duration": { pattern?: string; max: number; percentile?: number; attributes?: SpanAttributeFilter };

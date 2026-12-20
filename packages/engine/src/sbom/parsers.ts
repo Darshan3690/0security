@@ -2,7 +2,7 @@
  * Lockfile parsers. Each takes the text of one lockfile and returns the packages it pins. They read text only:
  * nothing is executed, installed or fetched, and a file that does not parse gives no packages rather than a guess.
  */
-import { parse as parseYaml } from "yaml";
+import { parseAllDocuments, parse as parseYaml } from "yaml";
 
 /**
  * `text` cut at the first `marker`. Lockfiles come from the repository being scanned, and a regex such as `/\(.*$/` or
@@ -84,13 +84,18 @@ export function parseNpmLock(source: string): Component[] {
   const found: Component[] = [];
   if (isObject(lock.packages)) {
     const packages = lock.packages;
+    // A link (a workspace or a local folder) points at the entry of the folder it installs.
+    const linked = (entry: unknown): unknown => isObject(entry) && entry.link === true ? (text(entry.resolved) ? packages[text(entry.resolved)] : undefined) : entry;
+    // npm leaves out `name` when a workspace's folder has the same name; the link to it still says it.
+    const linkNames = new Map<string, string>();
+    for (const [path, entry] of Object.entries(packages)) if (isObject(entry) && entry.link === true && text(entry.resolved)) linkNames.set(text(entry.resolved), npmNameOf(path, {}));
     // Node resolves a dependency from the package's own node_modules, then each parent's.
     const resolve = (from: string, dep: string): { name: string; version: string } | undefined => {
       let base = from;
       for (;;) {
         const path = `${base}${base ? "/" : ""}node_modules/${dep}`;
-        const target = packages[path];
-        if (isObject(target) && target.link !== true && text(target.version)) return { name: npmNameOf(path, target), version: text(target.version) };
+        const target = linked(packages[path]);
+        if (isObject(target) && text(target.version)) return { name: npmNameOf(path, target), version: text(target.version) };
         if (!base) return undefined;
         const cut = base.lastIndexOf("/node_modules/");
         base = cut >= 0 ? base.slice(0, cut) : "";
@@ -98,7 +103,7 @@ export function parseNpmLock(source: string): Component[] {
     };
     for (const [path, entry] of Object.entries(packages)) {
       if (!path || !isObject(entry) || entry.link === true) continue;
-      const name = npmNameOf(path, entry);
+      const name = text(entry.name) || linkNames.get(path) || npmNameOf(path, entry);
       const version = text(entry.version);
       if (!name || !version) continue;
       const dependsOn: Array<{ name: string; version: string }> = [];
@@ -152,15 +157,23 @@ function pnpmDependency(name: string, value: unknown): { name: string; version: 
   const parsed = pnpmKey(raw);
   return parsed && /^\d/.test(parsed.version) ? parsed : undefined;
 }
+/**
+ * Every YAML document in a file, or undefined if any of them does not parse. pnpm 11 and later write the version of
+ * pnpm itself (`packageManagerDependencies`) as a document of its own before the project's, separated by `---`.
+ */
+function yamlDocuments(source: string): unknown[] | undefined {
+  try {
+    const documents = Array.from(parseAllDocuments(source, { schema: "core" }));
+    return documents.some(document => document.errors.length) ? undefined : documents.map(document => document.toJS());
+  } catch { return undefined; }
+}
 export function parsePnpmLock(source: string): Component[] {
-  let lock: unknown;
-  try { lock = parseYaml(source, { schema: "core" }); } catch { return []; }
-  if (!isObject(lock) || !isObject(lock.packages)) return [];
-  // v9 keeps the graph in `snapshots` (one per peer-dependency variant); v5 and v6 keep it on the package itself.
-  const graphSource = isObject(lock.snapshots) ? lock.snapshots : lock.packages;
+  const locks = (yamlDocuments(source) ?? []).filter(lock => isObject(lock) && isObject(lock.packages)) as Array<Record<string, unknown> & { packages: Record<string, unknown> }>;
+  if (!locks.length) return [];
   const edges = new Map<string, Map<string, { name: string; version: string }>>();
   const identity = (parsed: { name: string; version: string }) => `${parsed.name}@${parsed.version}`;
-  for (const [key, entry] of Object.entries(graphSource)) {
+  // v9 keeps the graph in `snapshots` (one per peer-dependency variant); v5 and v6 keep it on the package itself.
+  for (const [key, entry] of locks.flatMap(lock => Object.entries(isObject(lock.snapshots) ? lock.snapshots : lock.packages))) {
     const parsed = pnpmKey(key);
     if (!parsed || !/^\d/.test(parsed.version)) continue;
     const list = edges.get(identity(parsed)) ?? new Map();
@@ -172,7 +185,7 @@ export function parsePnpmLock(source: string): Component[] {
     }
   }
   const found = new Map<string, Component>();
-  for (const [key, entry] of Object.entries(lock.packages)) {
+  for (const [key, entry] of locks.flatMap(lock => Object.entries(lock.packages))) {
     const parsed = pnpmKey(key);
     if (!parsed || !/^\d/.test(parsed.version)) continue;
     const resolution = isObject(entry) && isObject(entry.resolution) ? entry.resolution : {};
@@ -180,7 +193,14 @@ export function parsePnpmLock(source: string): Component[] {
     const dev = isObject(entry) && entry.dev === true;
     const local = npmLocalOf(text(resolution.tarball)) ?? (text(resolution.directory) || text(resolution.repo) || text(resolution.commit) || (text(resolution.type) && text(resolution.type) !== "npm") ? "workspace" as const : undefined);
     const previous = found.get(identity(parsed));
-    if (previous) { if (!previous.hashes?.length && hashes.length) previous.hashes = hashes; if (!previous.local && local) previous.local = local; continue; }
+    if (previous) {
+      // The same package in a second document: a hash is kept only where the documents agree, as across lockfiles.
+      const kept = [...(previous.hashes ?? [])];
+      for (const hash of hashes) { const same = kept.findIndex(other => other.alg === hash.alg); if (same < 0) kept.push(hash); else if (kept[same]!.content !== hash.content) kept.splice(same, 1); }
+      if (kept.length) previous.hashes = kept; else delete previous.hashes;
+      if (!previous.local && local) previous.local = local;
+      continue;
+    }
     found.set(identity(parsed), { ecosystem: "npm", name: parsed.name, version: parsed.version, ...(local ? { local } : {}), ...(dev ? { dev: true } : {}), ...(hashes.length ? { hashes } : {}), ...(edges.has(identity(parsed)) ? { dependsOn: [...edges.get(identity(parsed))!.values()] } : {}) });
   }
   return [...found.values()];

@@ -23,7 +23,9 @@ export interface Row {
   mitigation?: string;
   /** Attack runs, obeyed rows only: the catalog fix id; RunView.suggestions has its worked examples under the test id. */
   fix?: string;
-  latencyMs?: number; costUsd?: number; tokens?: number; score?: number;
+  latencyMs?: number; costUsd?: number; costSource?: "reported" | "estimated" | "cached" | "mixed"; tokens?: number; score?: number;
+  gateway?: { deployment?: string; requestId?: string; fallbacks?: number };
+  throughput?: { tokensPerSecond: number; basis: "generation" | "end-to-end" };
   /** Multi-turn attacks: the conversation, attacker as `user`, target as `assistant`. */
   turns?: Turn[]; turnsTruncated?: boolean; successTurn?: number;
   /** Dataset tags; the ISO code of a translated test; attack runs: the generator id. */
@@ -111,6 +113,21 @@ export interface RunView extends RunMeta {
   metrics?: MetricsView;
   /** Runs with local targets: sandbox or none; absent in runs saved before it was recorded and in runs with remote targets only. */
   isolation?: IsolationView;
+  /** Production trace runs (`redteam traces score`): how the traces were chosen and one row per scored trace. */
+  production?: ProductionView;
+}
+/** One scored production trace (cli web/redteam-store.ts productionView). Untrusted text: render as text only. */
+export interface ProductionTraceView { traceId: string; componentSpanId?: string; service?: string; name: string; startedAt?: string; durationMs?: number; model?: string; spanCount: number; errorCount: number; toolCalls: string[]; hasSpans: boolean }
+export interface ProductionSessionView {
+  project: string; revision: string; pendingTraces: number; excludedTraces: number;
+  windows: Array<{ id: string; status: Verdict; passed: number; traceIds: string[] }>;
+}
+export interface ProductionView {
+  sessions?: ProductionSessionView;
+  mode: "file" | "receive" | "pull"; from: string;
+  stats: { seen: number; selected: number; noOutput: number; filtered: number; sampledOut: number; overCap: number };
+  sampleRate: number | null; maxTraces: number | null; judgeCalls: number; maxJudgeCalls: number | null; judgeRefused: number;
+  traces: ProductionTraceView[];
 }
 /** The target context of a run (engine history/context.ts). */
 export interface ContextRule { id: string; text: string; severity: string }
@@ -119,7 +136,8 @@ export interface ContextTool { name: string; kit: string; description: string; p
 export interface RunContext { purpose?: string; policies: ContextRule[]; intents: ContextRule[]; tools: ContextTool[]; /** 0-1, from `report.passThreshold`. */ passThreshold?: number }
 export interface RunList { runs: RunMeta[]; skipped: { id: string; reason: string }[]; truncated: boolean }
 export interface Change { key: string; test: string; target: string; strategy: string; from: Verdict | "absent"; to: Verdict | "absent" }
-export interface Comparison { a: RunMeta; b: RunMeta; regressions: Change[]; fixes: Change[]; otherChanges: Change[]; added: Change[]; removed: Change[]; unchanged: number }
+/** `regressions`: not failing in a, failing in b. `newFailures`: tests only in b that fail (also listed in `added`), as `history compare` counts them. */
+export interface Comparison { a: RunMeta; b: RunMeta; regressions: Change[]; fixes: Change[]; otherChanges: Change[]; added: Change[]; removed: Change[]; newFailures?: Change[]; unchanged: number }
 
 /** `GET /api/redteam/runs`. */
 export interface RunsResponse extends RunList { dir: string; configPath: string; configExists: boolean }

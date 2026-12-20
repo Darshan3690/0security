@@ -15,6 +15,7 @@ import type { ReviewRunner } from "../bitbucket/review.js";
 import type { Reviewer, ReviewerSettings } from "../bitbucket/service.js";
 import { configureAudit } from "./audit.js";
 import { applyTestLicense, makeTestLicense } from "./__fixtures__/test-license.js";
+import { FileWebhookSecretBackend } from "@0/engine/storage";
 import { SignedWebhookReceiver, SignedWebhookSecrets } from "./signed-webhook.js";
 import { WebSentinelService } from "./sentinels.js";
 
@@ -115,7 +116,7 @@ describe("settings and storage", () => {
     const listed = (await h.call("GET", `${P}/${h.sentinelId}/triggers`)).data.triggers as Array<{ kind: string; bitbucket: Record<string, unknown> }>;
     expect(listed.map(item => item.kind)).toEqual(["bitbucket-pr", "bitbucket-pr"]);
     expect(listed.find(item => item.bitbucket["platform"] === "dc")!.bitbucket).toMatchObject({ platform: "dc", baseUrl: "https://bitbucket.example.com", tokenEnv: "BITBUCKET_DC_TOKEN", events: ["updated"], maxFiles: 20, budgetUsd: 0.5 });
-    expect(h.service.isWebhookTrigger(cloud.data.trigger.id)).toBe(true);
+    expect(await h.service.isWebhookTrigger(cloud.data.trigger.id)).toBe(true);
   });
 
   it("refuses inline secrets, odd credentials, relative paths, bad urls and missing settings", async () => {
@@ -303,8 +304,8 @@ async function receiverFor(h: Harness, triggerId: string) {
   const secretsDir = mkdtempSync(join(tmpdir(), "zero-bitbucket-secrets-"));
   dirs.push(secretsDir);
   configureAudit(join(secretsDir, "audit.db"));
-  const secrets = new SignedWebhookSecrets(secretsDir, () => clock);
-  const secret = secrets.rotate(triggerId);
+  const secrets = new SignedWebhookSecrets(new FileWebhookSecretBackend(secretsDir), () => clock);
+  const secret = await secrets.rotate(triggerId);
   const receiver = new SignedWebhookReceiver({ secrets, now: () => clock, dispatcher: () => ({ deliver: (id, input) => h.service.deliverSignedWebhook(id, input) }) });
   const server = createServer((req, res) => { void receiver.handle(req, res, "127.0.0.1", triggerId); });
   await new Promise<void>(done => server.listen(0, "127.0.0.1", done));

@@ -3,7 +3,7 @@ import { createServer, type ServerResponse } from "node:http";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { execFile } from "node:child_process";
 import { mkdirSync } from "node:fs";
-import { extname, join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import { URL } from "node:url";
 import { enginesConfigOption } from "./shared-options.js";
 import { Option, type Command } from "commander";
@@ -24,9 +24,12 @@ import { handleRemoteProviderRelayRequest } from "../web/remote-provider-relay.j
 import { BackendConnectionRegistry, backendBearerFromEnv, createBackendHandshake, handleBackendConnectionRequest } from "../web/backend-connections.js";
 import { WorkflowEngineService } from "../workflow-engine-service.js";
 import { retainedScanSnapshot } from "../web/report-artifacts.js";
-import { findingsServiceFor } from "../web/findings-service.js";
+import { configureSharedFindings, findingsServiceFor, localFindingsServiceFor, refreshSharedFindings, sharedFindings } from "../web/findings-service.js";
+import { FindingsRecordSync } from "../web/findings-record-sync.js";
+import { haRecordCopyPath } from "../ha-finding-edits.js";
+import { openSharedDb } from "../web/shared-db.js";
 import { retainedFindingsAcrossDatabases } from "../web/findings-export.js";
-import { handleFindingImpactRequest } from "../web/finding-impact.js";
+import { handleFindingImpactOnRecord, handleFindingImpactRequest } from "../web/finding-impact.js";
 import { FindingsAccessError, FindingsAccessTokenStore, handleFindingsAccessTokenRequest } from "../web/findings-access-tokens.js";
 import { ServiceAccountStore, type ServiceAccountPolicy } from "../web/service-accounts.js";
 import { handleServiceAccountAdminRequest, handleServiceAccountApiRequest } from "../web/service-account-routes.js";
@@ -41,7 +44,7 @@ import { findTeamConfigPath, handleTeamSetupRequest, TeamSetupService } from "..
 import { TeamAuth, TeamAuthError } from "../web/team-auth.js";
 import { CollaborationService } from "../web/collaboration.js";
 import { scopeFilterFor, scopedRouteDenied } from "../web/findings-scope.js";
-import { SCIM_BASE, handleScimRequest } from "../web/scim-routes.js";
+import { SCIM_BASE, handleScimRequest, useSharedScimCounters } from "../web/scim-routes.js";
 import { authorizeTeamApi, handleTeamRequest, assertTeamConsoleMutation } from "../web/team-web.js";
 import { isTeamSsoRoute } from "../web/team-sso-routes.js";
 import { handleTeamPresenceStream } from "../web/team-presence-stream.js";
@@ -52,20 +55,23 @@ import { restartCommand, spawnRestart } from "../web/self-restart.js";
 import { assertLocalEngineAvailable, discoverLocalEngine, registerLocalEngine } from "../local-engine.js";
 import { loadManagedWorker, validateWorkerOptions, type WorkerDeployResult } from "../worker-deploy.js";
 import { discoverSshHosts } from "../worker-hosts.js";
-import { WebRequestError, errorStatusCode, authorizeWebRequest, json, text, sendFile, readJson, readForm, requireControlToken, isLoopbackDashboardHost } from "../web/dashboard-http.js";
+import { WebRequestError, errorStatusCode, isServiceUnavailable, SERVICE_UNAVAILABLE_MESSAGE, authorizeWebRequest, json, text, sendFile, readJson, readForm, requireControlToken, isLoopbackDashboardHost } from "../web/dashboard-http.js";
 import { resolveDashboardAssetDir, resolveAssetPath } from "../web/dashboard-assets.js";
 import { resolveCliEntrypoint } from "../web/dashboard-daemon.js";
 import { handleWebConsoleApiRequest, handleApiRequest } from "../web/dashboard-api.js";
 import { frameProtectionHeaders } from "../web/self-edit-preview.js";
 import { isAnonymousApiExemption, isBrowserOnlyRoute, privilegedRouteDenial } from "../web/privileged-routes.js";
 import { audit, auditActor, auditDenial, configureAudit, currentAuditDbPath, setAuditSinkStatus, setSiemHealth } from "../web/audit.js";
-import { openHaRuntime, type HaRuntimeHandle } from "../ha-bridge.js";
+import { changeFeed, newReplicaId, openHaFindingsRecord, openHaRuntime, openHaSessionStore, replicaLiveness, type HaFindingsRecordHandle, type HaRuntimeHandle } from "../ha-bridge.js";
+import { ChangeNotifier, notifyingFindingsRecord, notifyingSentinelStore, receiveChanges } from "../web/change-fanout.js";
+import { ThreadReplicator } from "../web/thread-replication.js";
+import { ThreadRouter, parseReplicaUrl } from "../web/thread-routing.js";
 import { startAuditPush } from "../audit-push.js";
 import { startSiemPushFromEnv } from "../siem-push.js";
 import { ServerModeGuard, handleHealth, isHealthRequest, isWildcardHost, resolveAccessSecret, splitList, validateAccessToken, type ServerPhase, type ServerRequestContext } from "../web/server-mode.js";
 import { hostname } from "node:os";
-import { listAudit, TeamUserTable, type AuditSink } from "@0/engine/storage";
-import { GITHUB_WEBHOOK_PATH, GitHubWebhookReceiver, WebhookSecretStore } from "../web/github-webhook.js";
+import { listAudit, resolveOsecDbPath, SqliteTeamUserStore, FileWebhookSecretBackend, type AuditSink } from "@0/engine/storage";
+import { GITHUB_WEBHOOK_PATH, GitHubWebhookReceiver, githubWebhookSecrets } from "../web/github-webhook.js";
 import { SignedWebhookReceiver, SignedWebhookSecrets, signedWebhookTriggerId } from "../web/signed-webhook.js";
 
 type DashboardOptions = {
@@ -198,7 +204,13 @@ export function registerDashboardCommand(program: Command): void {
       if (!Number.isInteger(timeCapMs) || timeCapMs < 1 || timeCapMs > 86_400_000 || !Number.isFinite(costCapUsd) || costCapUsd <= 0 || costCapUsd > 1000) throw new Error("Engine limits must be positive, with time at most 86400000 ms and cost at most $1000.");
       const controlToken = randomUUID();
       const publicOrigin = serverMode && publicUrl ? new URL(publicUrl).origin : origin;
-      let teamAuth = new TeamAuth({ configPath: teamConfigPath, origin: publicOrigin });
+      // Sessions live in memory on one server. With a shared database they live there, so any replica can read them.
+      // One id per process: the runtime renews a lease under it and the shared stores stamp it on the work this replica starts.
+      const replicaId = newReplicaId();
+      const haSessions = serverMode ? await openHaSessionStore(process.env, { replicaId }) : null;
+      let teamAuth = new TeamAuth({ configPath: teamConfigPath, origin: publicOrigin, ...(haSessions ? { sessions: haSessions.store, state: haSessions.state, counters: haSessions.counters } : {}) });
+      if (haSessions) teamAuth.sessionStoreFactory = () => ({ sessions: haSessions.store, state: haSessions.state, counters: haSessions.counters });
+      if (haSessions) useSharedScimCounters(teamAuth, haSessions.counters);
       let serverGuard: ServerModeGuard | undefined;
       let generatedAccess: { path?: string; token: string } | undefined;
       if (serverMode) {
@@ -211,17 +223,19 @@ export function registerDashboardCommand(program: Command): void {
           accessToken = secret.token;
           if (secret.generated) generatedAccess = secret;
         } else if (configured) console.error(chalk.yellow("  Team sign-in is configured, so the access token is ignored."));
-        serverGuard = new ServerModeGuard({ allowedHosts, trustedProxies, publicUrl, accessToken });
+        serverGuard = new ServerModeGuard({ allowedHosts, trustedProxies, publicUrl, accessToken, ...(haSessions ? { sessions: haSessions.accessStore, counters: haSessions.counters } : {}) });
       }
       // The GitHub webhook receiver exists only in server mode; without it the route is not mounted at all.
+      // Secrets live in the shared database when one is named, so a secret rotated on one replica verifies on every other.
       let webhookSentinels: () => WebSentinelService | undefined = () => undefined;
+      const webhookSecrets = haSessions ? haSessions.webhookSecrets : new FileWebhookSecretBackend(homeStateDir());
       const webhook = serverMode ? new GitHubWebhookReceiver({
-        secrets: new WebhookSecretStore(homeStateDir()),
+        secrets: githubWebhookSecrets(webhookSecrets), ...(haSessions ? { deliveries: haSessions.webhookDeliveries, rates: haSessions.counters } : {}),
         dispatcher: () => { const service = webhookSentinels(); return service ? { targets: (repo, base) => service.webhookTargets(repo, base), check: id => service.checkTrigger(id), eventTargets: event => service.webhookEventTargets(event), deliver: (id, event) => service.deliverWebhookEvent(id, event) } : undefined; },
       }) : undefined;
-      const signedWebhookSecrets = serverMode ? new SignedWebhookSecrets(homeStateDir()) : undefined;
-      const signedWebhook = signedWebhookSecrets ? new SignedWebhookReceiver({ secrets: signedWebhookSecrets, dispatcher: () => { const service = webhookSentinels(); return service ? { deliver: (id, input) => service.deliverSignedWebhook(id, input) } : undefined; } }) : undefined;
-      const webhookConsole = webhook ? { receiver: webhook, ...(signedWebhookSecrets ? { signed: { secrets: signedWebhookSecrets, isWebhookTrigger: (id: string) => webhookSentinels()?.isWebhookTrigger(id) ?? false, ...(publicUrl ? { baseUrl: publicUrl.toString() } : {}) } } : {}), ...(publicUrl ? { payloadUrl: new URL(GITHUB_WEBHOOK_PATH, publicUrl).toString() } : {}) } : undefined;
+      const signedWebhookSecrets = serverMode ? new SignedWebhookSecrets(webhookSecrets) : undefined;
+      const signedWebhook = signedWebhookSecrets ? new SignedWebhookReceiver({ secrets: signedWebhookSecrets, ...(haSessions ? { deliveries: haSessions.webhookDeliveries, rates: haSessions.counters } : {}), dispatcher: () => { const service = webhookSentinels(); return service ? { deliver: (id, input) => service.deliverSignedWebhook(id, input) } : undefined; } }) : undefined;
+      const webhookConsole = webhook ? { receiver: webhook, ...(signedWebhookSecrets ? { signed: { secrets: signedWebhookSecrets, isWebhookTrigger: async (id: string) => await webhookSentinels()?.isWebhookTrigger(id) ?? false, ...(publicUrl ? { baseUrl: publicUrl.toString() } : {}) } } : {}), ...(publicUrl ? { payloadUrl: new URL(GITHUB_WEBHOOK_PATH, publicUrl).toString() } : {}) } : undefined;
       let phase: ServerPhase = "starting";
       let dbProbe = { at: 0, ok: false };
       // The shared database, when one is named. Ready means this replica's own database and the shared one both answer.
@@ -234,23 +248,30 @@ export function registerDashboardCommand(program: Command): void {
       };
       let teamDirectory = teamAuth.enabled ? join(homeStateDir(), "teams", createHash("sha256").update(teamAuth.workspaceId!).digest("hex")) : undefined;
       if (teamDirectory) { mkdirSync(teamDirectory, { recursive: true, mode: 0o700 }); if (!explicitTeamConfig) opts.dbPath = join(teamDirectory, "data.db"); else opts.dbPath ??= join(teamDirectory, "data.db"); }
-      let collaboration = teamAuth.enabled ? new CollaborationService({ workspaceId: teamAuth.workspaceId!, stateDir: join(teamDirectory!, "collaboration"), resolveSession: sessionId => teamAuth.resolveSessionId(sessionId) }) : undefined;
+      let collaboration = teamAuth.enabled ? new CollaborationService({ workspaceId: teamAuth.workspaceId!, ...(haSessions ? { store: haSessions.collaboration(teamAuth.workspaceId!) } : { stateDir: join(teamDirectory!, "collaboration") }), resolveSession: sessionId => teamAuth.resolveSessionId(sessionId) }) : undefined;
       // Never recover another live host's database while opening a second UI.
       assertLocalEngineAvailable(opts.dbPath);
-      configureAudit(opts.dbPath);
+      configureAudit(haSessions ? haSessions.audit : opts.dbPath);
       // Outbound webhooks: nothing is sent until the owner adds a subscription under Settings > Notifications > Webhooks.
       configureOutboundWebhooks(new OutboundWebhookDispatcher(new OutboundWebhookStore(homeStateDir()), new DeliveryLog(homeStateDir()), { warn: line => console.error(chalk.yellow(`  ${line}`)) }));
-      // Team accounts live in the server database. Users in the team file are imported once; the database wins afterwards.
+      // Team accounts live in the server database (or the shared HA database). Users in the team file are imported once; the database wins afterwards.
       if (teamAuth.enabled) {
-        const accounts = teamAuth.attachStore(new TeamUserTable(opts.dbPath));
+        const accounts = haSessions
+          ? await teamAuth.attachStore(haSessions.teamUsers, haSessions.scim)
+          : await teamAuth.attachStore(new SqliteTeamUserStore(opts.dbPath));
         if (accounts.imported > 0) console.error(chalk.dim(`  Imported ${accounts.imported} team account${accounts.imported === 1 ? "" : "s"} from the team file into the server database.`));
       }
       // Optional SIEM push (ZERO_AUDIT_SINK_URL, environment only). A refused setting stops the start: a feed the operator thinks is on must not be silently off.
       // The push is paid (siem-push). Without a license the server still starts, the local audit log keeps working and the operator is told once why nothing is sent.
+      // With a shared database the audit log is shared too: only the leader sends it, and the place it reached is kept
+      // in the database, so a new leader continues there instead of sending everything again or skipping events.
+      let ha: HaRuntimeHandle | null = null;
+      const leads = () => ha !== null && ha.isLeader();
+      const sharedCursor = (name: string) => ({ load: () => haSessions!.cursors.load(name), save: (id: number) => haSessions!.cursors.save(name, id) });
       let auditSink: AuditSink | null = null;
       if (serverMode) {
         try {
-          auditSink = startAuditPush({ getDbPath: currentAuditDbPath, version: VERSION, host: hostname(), warn: line => console.error(chalk.yellow(line)) });
+          auditSink = startAuditPush({ getDbPath: currentAuditDbPath, version: VERSION, host: hostname(), warn: line => console.error(chalk.yellow(line)), ...(haSessions ? { shared: { store: haSessions.audit, mayRun: leads, cursor: sharedCursor("audit-sink") } } : {}) });
         } catch (error) {
           console.error(`0: ${error instanceof Error ? error.message : "invalid audit sink setting"}`);
           process.exit(1);
@@ -262,7 +283,8 @@ export function registerDashboardCommand(program: Command): void {
       let siemPush: ReturnType<typeof startSiemPushFromEnv> = null;
       if (serverMode) {
         try {
-          siemPush = startSiemPushFromEnv({ getDbPath: currentAuditDbPath, version: VERSION, host: hostname(), warn: line => console.error(chalk.yellow(line)) });
+          // The queue stays in this replica's own database; with a shared audit log the events are read from there.
+          siemPush = startSiemPushFromEnv({ getDbPath: haSessions ? () => opts.dbPath : currentAuditDbPath, version: VERSION, host: hostname(), warn: line => console.error(chalk.yellow(line)), ...(haSessions ? { shared: { store: haSessions.audit, handover: { mayRun: leads, ...sharedCursor("siem-push") } } } : {}) });
         } catch (error) {
           console.error(`0: ${error instanceof Error ? error.message : "invalid SIEM config"}`);
           process.exit(1);
@@ -271,10 +293,15 @@ export function registerDashboardCommand(program: Command): void {
       }
       // Shared database (ZERO_HA_DATABASE_URL, environment only). A named database that cannot be used stops the start:
       // falling back to a different database would hide data from the other replicas.
-      let ha: HaRuntimeHandle | null = null;
+      let haFindings: HaFindingsRecordHandle | null = null;
+      let changes: ChangeNotifier | undefined;
+      // Threads: one replica owns each live Thread through a lease; another takes it over when the owner stops.
+      let threadReplicator: ThreadReplicator | undefined;
+      let threadRouter: ThreadRouter | undefined;
       if (serverMode) {
         try {
           ha = await openHaRuntime(process.env, {
+            instanceId: replicaId,
             onLeaderChange: leader => console.log(chalk.gray(`  Scheduler role: ${leader ? "this replica leads" : "another replica leads"}`)),
             onError: error => console.error(chalk.dim(`  Shared database: ${error instanceof Error ? error.message : "error"}`)),
           });
@@ -283,6 +310,40 @@ export function registerDashboardCommand(program: Command): void {
             haHealthy = () => runtime.healthy();
             await ha.start();
             console.log(chalk.gray(`  Shared database: ${ha.label}, ${ha.isLeader() ? "this replica leads" : "another replica leads"}`));
+            // Live updates across replicas: changes made here are announced on the shared database, and changes announced
+            // by the others reach the browsers this replica serves. Polling stays the fallback.
+            const feed = changeFeed(ha);
+            changes = new ChangeNotifier(feed, () => collaboration);
+            collaboration?.relayChanges((kind, id) => feed.publish({ kind, id }));
+            receiveChanges(feed, { collaboration: () => collaboration, findings: () => sharedFindings() });
+            if (haSessions) {
+              const onThreadError = (error: unknown) => console.error(chalk.dim(`  Shared Threads: ${error instanceof Error ? error.message : "error"}`));
+              const replicaUrl = parseReplicaUrl(process.env.ZERO_HA_REPLICA_URL);
+              threadReplicator = new ThreadReplicator({ store: haSessions.threads, owner: ha.instanceId, ownerUrl: replicaUrl, onError: onThreadError });
+              threadRouter = new ThreadRouter({ replicator: threadReplicator, secret: await haSessions.threads.sharedSecret("thread-forward"), ...(replicaUrl ? { self: replicaUrl } : {}), onError: onThreadError });
+              threadReplicator.start();
+              console.log(chalk.gray(`  Shared Threads: replica ${ha.instanceId}, ${replicaUrl ? `forwarded to ${replicaUrl}` : "no ZERO_HA_REPLICA_URL, so requests for another replica's Thread get 421"}`));
+            }
+            // Findings: this replica publishes what its own databases record and reads every replica's from a local copy.
+            haFindings = await openHaFindingsRecord(process.env);
+            if (haFindings) {
+              const sync = new FindingsRecordSync({
+                store: changes ? notifyingFindingsRecord(haFindings.store, changes) : haFindings.store,
+                copyPath: haRecordCopyPath(opts.dbPath),
+                localPaths: () => localFindingsServiceFor(opts.dbPath).sources().sources.map(source => source.id),
+                mainPath: localFindingsServiceFor(opts.dbPath).sharedPath,
+                openLocal: async path => {
+                  if (path === resolveOsecDbPath(opts.dbPath)) return { db: await openSharedDb(opts.dbPath), release: () => undefined };
+                  const { osecDB } = await import("@0/engine/storage");
+                  const db = new osecDB(path);
+                  return { db, release: () => db.close() };
+                },
+                onError: error => console.error(chalk.dim(`  Shared findings: ${error instanceof Error ? error.message : "error"}`)),
+              });
+              await sync.sync();
+              configureSharedFindings(sync);
+              sync.start();
+            }
           }
         } catch (error) {
           console.error(`0: ${error instanceof Error ? error.message : "invalid shared database setting"}`);
@@ -342,7 +403,9 @@ export function registerDashboardCommand(program: Command): void {
           console.log(chalk.gray("  Dashboard assets not found: serving the API only."));
         }
         startupAssetCleanup = cleanupAssetDir;
-        const buildServices = (auth: TeamAuth, dbPath = opts.dbPath, stateDir = teamDirectory, relayEpoch = localHandshake.serverInstanceId) => createWorkspaceServices({ ...(ha ? { mayPollSentinels: () => ha!.isLeader() } : {}), updates, relayEpoch, auth, dbPath, stateDir, workspace: opts.engineWorkspace, allowApply: opts.engineAllowApply, controlToken, engineBearer, timeCapMs, costCapUsd, sourceReviewScanners, sourceReviewRules });
+        // Sentinel writes on this replica are announced to the others, so their Sentinel pages refresh.
+        const sharedSentinels = haSessions && changes ? notifyingSentinelStore(haSessions.sentinels, changes) : undefined;
+        const buildServices = (auth: TeamAuth, dbPath = opts.dbPath, stateDir = teamDirectory, relayEpoch = localHandshake.serverInstanceId) => createWorkspaceServices({ ...(threadReplicator ? { threads: threadReplicator } : {}), ...(ha ? { mayPollSentinels: () => ha!.isLeader() } : {}), ...(haSessions ? { stores: { sentinels: sharedSentinels ?? haSessions.sentinels, workflows: haSessions.workflows } } : {}), ...(ha ? { lease: replicaLiveness(ha) } : {}), updates, relayEpoch, auth, dbPath, stateDir, workspace: opts.engineWorkspace, allowApply: opts.engineAllowApply, controlToken, engineBearer, timeCapMs, costCapUsd, sourceReviewScanners, sourceReviewRules });
         let services = await buildServices(teamAuth);
         stopHostReconnect = watchManagedHosts();
         let { skills, gateway: consoleGateway, engagements, operator, workflows, github, sentinels } = services;
@@ -357,6 +420,7 @@ export function registerDashboardCommand(program: Command): void {
         const findingsRetention = findingsRetentionDays();
         if (findingsRetention !== undefined) {
           const pruneFindings = () => {
+            // With replicas only the leader prunes, on the shared record.
             if (ha && !ha.isLeader()) return;
             void pruneFindingsServer(opts.dbPath, findingsRetention, retentionCutoff(findingsRetention))
               .catch(error => console.error(chalk.yellow(`  Findings retention job failed: ${error instanceof Error ? error.message : String(error)}`)));
@@ -366,8 +430,9 @@ export function registerDashboardCommand(program: Command): void {
         }
         runningThreads = () => consoleGateway.activeThreadCount() + (workflows.hasActiveWork() ? 1 : 0);
         startupGateway = consoleGateway; startupOperator = operator; startupWorkflows = workflows; startupGitHub = github; startupSentinels = sentinels;
-        let findingsAccess = new FindingsAccessTokenStore({ workspaceId: teamAuth.workspaceId ?? localHandshake.engineId, stateDir: join(teamDirectory ?? homeStateDir(), "findings-api-access") });
-        let findingsRead = new FindingsReadApi({ workspaceId: teamAuth.workspaceId ?? localHandshake.engineId, dbPath: opts.dbPath });
+        // One server answers the findings API from its main database; with replicas, from the copy of every main database.
+        let findingsAccess = new FindingsAccessTokenStore({ workspaceId: teamAuth.workspaceId ?? localHandshake.engineId, ...(haSessions ? { store: haSessions.findingsAccess(teamAuth.workspaceId ?? localHandshake.engineId) } : { stateDir: join(teamDirectory ?? homeStateDir(), "findings-api-access") }) });
+        let findingsRead = new FindingsReadApi({ workspaceId: teamAuth.workspaceId ?? localHandshake.engineId, dbPath: sharedFindings()?.mainCopyPath ?? opts.dbPath });
         // Service accounts belong to a team workspace; without team sign-in there are none.
         let serviceAccounts = teamAuth.enabled && teamDirectory ? new ServiceAccountStore({ workspaceId: teamAuth.workspaceId!, stateDir: join(teamDirectory, "service-accounts") }) : undefined;
         const serviceAccountPolicy: ServiceAccountPolicy = { role: name => teamAuth.roleDefinition(name), teamNames: () => teamAuth.teamNames() };
@@ -377,15 +442,16 @@ export function registerDashboardCommand(program: Command): void {
           activate: async prepared => {
             if (consoleGateway.hasActiveTurns() || workflows.hasActiveWork()) throw new TeamAuthError("Finish active work before creating a team workspace.", 409);
             const nextHandshake = createBackendHandshake(prepared.dbPath, capabilities);
+            if (haSessions) useSharedScimCounters(prepared.auth, haSessions.counters);
             const next = await buildServices(prepared.auth, prepared.dbPath, prepared.stateDir, nextHandshake.serverInstanceId);
             let nextBackends: BackendConnectionRegistry | undefined;
             let nextUnregister: (() => void) | undefined;
             try {
               nextBackends = new BackendConnectionRegistry({ configPath: opts.enginesConfig, localHandshake: nextHandshake });
-              const nextAccess = new FindingsAccessTokenStore({ workspaceId: prepared.workspaceId, stateDir: join(prepared.stateDir, "findings-api-access") });
-              const nextRead = new FindingsReadApi({ workspaceId: prepared.workspaceId, dbPath: prepared.dbPath });
+              const nextAccess = new FindingsAccessTokenStore({ workspaceId: prepared.workspaceId, ...(haSessions ? { store: haSessions.findingsAccess(prepared.workspaceId) } : { stateDir: join(prepared.stateDir, "findings-api-access") }) });
+              const nextRead = new FindingsReadApi({ workspaceId: prepared.workspaceId, dbPath: sharedFindings()?.mainCopyPath ?? prepared.dbPath });
               const nextServiceAccounts = new ServiceAccountStore({ workspaceId: prepared.workspaceId, stateDir: join(prepared.stateDir, "service-accounts") });
-              const nextCollaboration = new CollaborationService({ workspaceId: prepared.workspaceId, stateDir: join(prepared.stateDir, "collaboration"), resolveSession: sessionId => prepared.auth.resolveSessionId(sessionId) });
+              const nextCollaboration = new CollaborationService({ workspaceId: prepared.workspaceId, ...(haSessions ? { store: haSessions.collaboration(prepared.workspaceId) } : { stateDir: join(prepared.stateDir, "collaboration") }), resolveSession: sessionId => prepared.auth.resolveSessionId(sessionId) });
               nextUnregister = registerLocalEngine({ url: origin, token: controlToken, engineId: nextHandshake.engineId, serverInstanceId: nextHandshake.serverInstanceId!, pid: process.pid, workspace: opts.engineWorkspace ?? process.cwd() }, prepared.dbPath);
               if (consoleGateway.hasActiveTurns() || workflows.hasActiveWork()) throw new TeamAuthError("Finish active work before creating a team workspace.", 409);
               await services.dispose();
@@ -393,7 +459,7 @@ export function registerDashboardCommand(program: Command): void {
               stopHostReconnect?.();
               await localProviderSessions.dispose();
               modelBackends.dispose(); backends.dispose(); unregisterLocalEngine?.();
-              services = next; teamAuth = prepared.auth; teamDirectory = prepared.stateDir; opts.dbPath = prepared.dbPath; configureAudit(opts.dbPath); collaboration = nextCollaboration; localHandshake = nextHandshake; backends = nextBackends; modelBackends = new BackendConnectionRegistry({ configPath: opts.enginesConfig, localHandshake: nextHandshake }); localProviderSessions = new LocalProviderSessions({ registry: modelRegistry }); unregisterLocalEngine = nextUnregister;
+              services = next; teamAuth = prepared.auth; teamDirectory = prepared.stateDir; opts.dbPath = prepared.dbPath; configureAudit(haSessions ? haSessions.audit : opts.dbPath); collaboration = nextCollaboration; if (ha) { const feed = changeFeed(ha); collaboration.relayChanges((kind, id) => feed.publish({ kind, id })); } localHandshake = nextHandshake; backends = nextBackends; modelBackends = new BackendConnectionRegistry({ configPath: opts.enginesConfig, localHandshake: nextHandshake }); localProviderSessions = new LocalProviderSessions({ registry: modelRegistry }); unregisterLocalEngine = nextUnregister;
               ({ skills, gateway: consoleGateway, engagements, operator, workflows, github, sentinels } = next); engine = next.engine; findingsAccess = nextAccess; findingsRead = nextRead; serviceAccounts = nextServiceAccounts;
               startupGateway = consoleGateway; startupOperator = operator; startupWorkflows = workflows; startupGitHub = github; startupSentinels = sentinels;
               stopHostReconnect = watchManagedHosts();
@@ -428,14 +494,14 @@ export function registerDashboardCommand(program: Command): void {
             if (serverGuard && serverContext) {
               if (await serverGuard.handleAccessRoute(req, res, requestUrl.pathname, serverContext, teamAuth, () => readJson(req, 16_384))) return;
               const hasBearer = typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ");
-              if (!serverGuard.isAuthenticated(req, teamAuth)) {
+              if (!(await serverGuard.isAuthenticated(req, teamAuth))) {
                 const api = requestUrl.pathname.startsWith("/api/");
                 const sso = isTeamSsoRoute(req.method, requestUrl.pathname);
                 if (api && !sso && !hasBearer) { serverGuard.denyAnonymous(req, res, serverContext); return; }
                 if (!api) {
                   if (req.method !== "GET" && req.method !== "HEAD") { serverGuard.denyAnonymous(req, res, serverContext); return; }
                   if (STATIC_ASSET_EXTENSION.test(extname(requestUrl.pathname)) || requestUrl.pathname.startsWith("/assets/")) { json(res, 401, { code: "access_required", error: "Sign in to use this console." }); return; }
-                  serverGuard.sendLoginPage(req, res, serverContext, teamAuth); return;
+                  await serverGuard.sendLoginPage(req, res, serverContext, teamAuth); return;
                 }
               } else if (requestUrl.pathname.startsWith("/api/") && !hasBearer) {
                 const refusal = serverGuard.csrfDenial(req, serverContext);
@@ -449,7 +515,7 @@ export function registerDashboardCommand(program: Command): void {
                 const { handleRedteamRequest } = await import("../web/redteam-routes.js");
                 return handleRedteamRequest(req, res, requestUrl, { root: opts.engineWorkspace ?? process.cwd(), dbPath: opts.dbPath, publicOrigin, stateDir: teamDirectory ?? homeStateDir(), actor: () => `service account ${principal.account.name}`, teams: () => principal.account.teams, teamNames: () => teamAuth.teamNames() });
               } })) return;
-              const findingsCredential = findingsAccess.authenticate(req, requestUrl);
+              const findingsCredential = await findingsAccess.authenticate(req, requestUrl);
               if (requestUrl.pathname === "/api/v1/findings" || requestUrl.pathname.startsWith("/api/v1/findings/")) {
                 if (setup.status().pending) throw new WebRequestError("Workspace setup is in progress. Try again shortly.", 503);
                 if (!findingsCredential) throw new FindingsAccessError("A findings API key is required in the Authorization header.", 401);
@@ -460,12 +526,14 @@ export function registerDashboardCommand(program: Command): void {
                   const ingested = await handleFindingsIngest(req, requestUrl, findingsCredential, opts.dbPath);
                   json(res, ingested.status, ingested.data); return;
                 }
+                await refreshSharedFindings();
                 const reply = handleFindingsReadRequest(req, requestUrl, findingsRead);
                 if (!reply) throw new FindingsAccessError("Findings API route was not found.", 404);
                 json(res, reply.status, reply.data); return;
               }
               const ssoNavigation = isTeamSsoRoute(req.method, requestUrl.pathname);
-              if (!ssoNavigation && !requireControlToken(req, res, controlToken, engineBearer)) return;
+              // A request another replica forwarded passed that replica's control-token check; sign-in is checked here again.
+              if (!ssoNavigation && !threadRouter?.isForwarded(req) && !requireControlToken(req, res, controlToken, engineBearer)) return;
               const bearer = req.headers.authorization;
               const engineRequest = Boolean(engineBearer && typeof bearer === "string" && bearer.startsWith("Bearer ") && Buffer.byteLength(bearer.slice(7)) === Buffer.byteLength(engineBearer) && timingSafeEqual(Buffer.from(bearer.slice(7)), Buffer.from(engineBearer)));
               // Default-deny for the engine bearer on every mutating /api route (team setup/auth included) before any handler runs.
@@ -478,9 +546,9 @@ export function registerDashboardCommand(program: Command): void {
                 } finally { if (setupResponse === res) setupResponse = undefined; }
               }
               if (setup.status().pending && requestUrl.pathname !== "/api/team/session") throw new WebRequestError("Workspace setup is in progress. Try again shortly.", 503);
-              const serviceAccountReply = await handleServiceAccountAdminRequest(req, requestUrl, engineRequest ? null : teamAuth.resolveSession(req), { store: serviceAccounts, policy: serviceAccountPolicy }, () => readJson(req, 16_384));
+              const serviceAccountReply = await handleServiceAccountAdminRequest(req, requestUrl, engineRequest ? null : await teamAuth.resolveSession(req), { store: serviceAccounts, policy: serviceAccountPolicy }, () => readJson(req, 16_384));
               if (serviceAccountReply) { json(res, serviceAccountReply.status, serviceAccountReply.data); return; }
-              if (handleTeamPresenceStream(req, res, requestUrl, teamAuth, collaboration)) return;
+              if (await handleTeamPresenceStream(req, res, requestUrl, teamAuth, collaboration)) return;
               const teamReply = await handleTeamRequest(req, requestUrl, teamAuth, collaboration, consoleGateway, () => readJson(req), async (kind, id) => {
                 if (kind === "report") { engagements.get(id); return; }
                 const definition = await workflows.handle(`/api/console/workflow-definitions/${encodeURIComponent(id)}`, "GET", undefined, new URLSearchParams());
@@ -493,23 +561,25 @@ export function registerDashboardCommand(program: Command): void {
                 else json(res, teamReply.status, teamReply.data);
                 return;
               }
-              const memberScope = engineRequest ? undefined : scopeFilterFor(teamAuth.resolveSession(req));
-              const enforceRouteAccess = (pathname: string, method: string): boolean => {
-                if (!engineRequest) authorizeTeamApi(teamAuth, req, pathname);
-                const privilegedDenial = privilegedRouteDenial(pathname, method, { engineRequest, teamEnabled: teamAuth.enabled, role: teamAuth.resolveSession(req)?.role });
+              const memberScope = engineRequest ? undefined : scopeFilterFor(await teamAuth.resolveSession(req));
+              const enforceRouteAccess = async (pathname: string, method: string): Promise<boolean> => {
+                if (!engineRequest) await authorizeTeamApi(teamAuth, req, pathname);
+                const privilegedDenial = privilegedRouteDenial(pathname, method, { engineRequest, teamEnabled: teamAuth.enabled, role: (await teamAuth.resolveSession(req))?.role });
                 if (privilegedDenial) { auditDenial(req, pathname, privilegedDenial.data.code, engineRequest ? "engine" : "browser"); json(res, privilegedDenial.status, privilegedDenial.data); return false; }
                 if (memberScope && scopedRouteDenied(pathname)) { auditDenial(req, pathname, "scope_restricted", "browser"); json(res, 403, { code: "scope_restricted", error: "Your role is limited to some repositories and cannot use this route." }); return false; }
                 return true;
               };
-              if (!enforceRouteAccess(requestUrl.pathname, req.method ?? "GET")) return;
+              if (!(await enforceRouteAccess(requestUrl.pathname, req.method ?? "GET"))) return;
               res.setHeader("X-0-Engine-ID", localHandshake.engineId);
               const expectedEngineId = req.headers["x-0-expected-engine-id"];
               if (expectedEngineId !== undefined && expectedEngineId !== localHandshake.engineId) throw new WebRequestError("Request belongs to a different engine identity.", 409);
+              // A Thread another replica owns: forward the request there, or take the Thread over when its owner is gone.
+              if (threadRouter && await threadRouter.route(req, res, requestUrl)) return;
               const findingsAccessReply = await handleFindingsAccessTokenRequest(req, requestUrl, teamAuth, findingsAccess, () => readJson(req));
               if (findingsAccessReply) { json(res, findingsAccessReply.status, findingsAccessReply.data); return; }
               const remoteSessionRoute = /^\/api\/console\/remote-sessions(?:\/([^/]+)\/(configuration|status))?$/.exec(requestUrl.pathname);
               if (remoteSessionRoute) {
-                const ownerId = engineRequest ? "engine" : teamAuth.resolveSession(req)?.userId ?? "local";
+                const ownerId = engineRequest ? "engine" : (await teamAuth.resolveSession(req))?.userId ?? "local";
                 try {
                   if (remoteSessionRoute[1] && remoteSessionRoute[2] === "status" && req.method === "GET") {
                     const backendId = BackendDescriptorSchema.shape.id.parse(requestUrl.searchParams.get("backendId"));
@@ -531,15 +601,15 @@ export function registerDashboardCommand(program: Command): void {
                 if (!engineRequest) throw new WebRequestError("Provider relay transport requires an authenticated engine connection.", 403);
                 if (await handleRemoteProviderRelayRequest(req, res, requestUrl, services.remoteProviderRelays, () => readJson(req))) return;
               }
-              const backendRoute = await handleBackendConnectionRequest(req, res, requestUrl, backends, (backendId, sessionId) => localProviderSessions.release(backendId, sessionId, engineRequest ? "engine" : teamAuth.resolveSession(req)?.userId ?? "local"));
+              const backendRoute = await handleBackendConnectionRequest(req, res, requestUrl, backends, async (backendId, sessionId) => localProviderSessions.release(backendId, sessionId, engineRequest ? "engine" : (await teamAuth.resolveSession(req))?.userId ?? "local"));
               if (backendRoute.handled) { modelBackends.reload(); return; }
               if (backendRoute.localPath) {
                 requestUrl = new URL(backendRoute.localPath, origin);
-                if (!enforceRouteAccess(requestUrl.pathname, req.method ?? "GET")) return;
+                if (!(await enforceRouteAccess(requestUrl.pathname, req.method ?? "GET"))) return;
               }
               const skillsRoute = requestUrl.pathname.match(/^\/api\/skills(?:\/(.*))?$/);
               if (skillsRoute) {
-                const member = teamAuth.resolveSession(req);
+                const member = await teamAuth.resolveSession(req);
                 const access = { allowHostEdits: !teamAuth.enabled || engineRequest || member?.role === "owner", canWrite: !teamAuth.enabled || engineRequest || member?.role !== "viewer" };
                 const path = skillsRoute[1] ?? "";
                 let decodedPath: string;
@@ -563,7 +633,7 @@ export function registerDashboardCommand(program: Command): void {
               }
               const engagementRoute = requestUrl.pathname.match(/^\/api\/engagements(?:\/([^/]+)(?:\/(report))?)?$/);
               if (engagementRoute) {
-                const member = teamAuth.resolveSession(req);
+                const member = await teamAuth.resolveSession(req);
                 const engagementActor = member ? { userId: member.userId, displayName: member.displayName } : undefined;
                 const id = engagementRoute[1] ? decodeURIComponent(engagementRoute[1]) : undefined;
                 if (engagementRoute[2]) {
@@ -671,20 +741,25 @@ export function registerDashboardCommand(program: Command): void {
                 if (!engine) throw new WebRequestError("This engine does not admit persistent workflow calls.", 403);
                 if (req.method !== "POST") throw new WebRequestError("Method not allowed.", 405);
                 const input = z.object({ name: z.string().min(1).max(128), args: z.record(z.string(), z.unknown()) }).strict().parse(await readJson(req));
-                if (!engineRequest && typeof input.args.sessionId === "string") assertTeamConsoleMutation(req, input.args.sessionId, teamAuth, collaboration, consoleGateway);
+                if (!engineRequest && typeof input.args.sessionId === "string") await assertTeamConsoleMutation(req, input.args.sessionId, teamAuth, collaboration, consoleGateway);
                 json(res, 200, await engine.invoke(input.name, input.args));
                 return;
               }
               const findingsDelete = parseFindingsDeletePath(req.method ?? "GET", requestUrl.pathname);
               if (findingsDelete) {
                 if (engineRequest) throw new WebRequestError("This action is only available from the browser console.", 403);
-                const account = teamAuth.enabled ? teamAuth.resolveSession(req) : null;
+                const account = teamAuth.enabled ? await teamAuth.resolveSession(req) : null;
                 if (teamAuth.enabled && !account) throw new TeamAuthError("Sign in to this workspace.");
                 const reply = await handleFindingsDeleteRequest(requestUrl, findingsDelete, { dbPath: opts.dbPath, account, actor: auditActor({ engineRequest, teamEnabled: teamAuth.enabled, ...(account ? { displayName: account.displayName, userId: account.userId } : {}) }) });
                 json(res, reply.status, reply.data); return;
               }
               if (/^\/api\/findings\/[^/]+\/impact-assessment$/.test(requestUrl.pathname)) {
                 const input = req.method === "POST" || req.method === "DELETE" ? await readJson(req) : undefined;
+                const record = sharedFindings();
+                if (record) {
+                  const result = await handleFindingImpactOnRecord(requestUrl.pathname, req.method ?? "GET", input, record.store);
+                  if (result) { json(res, result.status, result.data); return; }
+                }
                 const impactId = decodeURIComponent(requestUrl.pathname.split("/")[3] ?? "");
                 const owner = await findingsServiceFor(opts.dbPath).sourceOfFinding(impactId);
                 const result = handleFindingImpactRequest(requestUrl.pathname, req.method ?? "GET", input, { dbPath: owner?.id ?? opts.dbPath });
@@ -708,17 +783,22 @@ export function registerDashboardCommand(program: Command): void {
               // Model scan history is kept in the state dir.
               if (requestUrl.pathname.startsWith("/api/redteam/")) {
                 const { handleRedteamRequest } = await import("../web/redteam-routes.js");
-                if (await handleRedteamRequest(req, res, requestUrl, { root: opts.engineWorkspace ?? process.cwd(), dbPath: opts.dbPath, publicOrigin, stateDir: teamDirectory ?? homeStateDir(), actor: request => (engineRequest ? undefined : teamAuth.resolveSession(request)?.displayName), teams: request => (engineRequest ? null : teamAuth.resolveSession(request)?.teams ?? null), teamNames: () => teamAuth.teamNames() })) return;
+                const redteamMember = engineRequest ? undefined : await teamAuth.resolveSession(req);
+                if (await handleRedteamRequest(req, res, requestUrl, { root: opts.engineWorkspace ?? process.cwd(), dbPath: opts.dbPath, publicOrigin, stateDir: teamDirectory ?? homeStateDir(), actor: () => redteamMember?.displayName,
+                  ...(teamAuth.enabled ? { reviewIdentity: (_req, id) => id ? teamAuth.lookupUser(id) : redteamMember ?? null } : {}),
+                  teams: () => (engineRequest ? null : redteamMember?.teams ?? null), teamNames: () => teamAuth.teamNames() })) return;
               }
               // Prompt files, versions and labels of the same project folder; `GET /api/prompts/<name>?label=` is the runtime read.
               if (requestUrl.pathname === "/api/prompts" || requestUrl.pathname.startsWith("/api/prompts/")) {
                 const { handlePromptsRequest } = await import("../web/prompts-routes.js");
-                if (await handlePromptsRequest(req, res, requestUrl, { root: opts.engineWorkspace ?? process.cwd(), actor: request => (engineRequest ? undefined : teamAuth.resolveSession(request)?.displayName) })) return;
+                const promptsMember = engineRequest ? undefined : await teamAuth.resolveSession(req);
+                if (await handlePromptsRequest(req, res, requestUrl, { root: opts.engineWorkspace ?? process.cwd(), actor: () => promptsMember?.displayName, teams: () => (engineRequest ? null : promptsMember?.teams ?? null) })) return;
               }
               const consoleHandled = await handleWebConsoleApiRequest(req, res, requestUrl, consoleGateway, operator, workflows, github, sentinels, engineRequest ? undefined : { auth: teamAuth, collaboration }, skills, webhookConsole);
               if (consoleHandled) return;
+              const auditMember = engineRequest ? null : await teamAuth.resolveSession(req);
               const handled = await handleApiRequest(req, res, requestUrl.pathname, opts.dbPath, controlToken, engineBearer, engine ? id => engine!.resolveScanDatabase(id) : undefined, (() => {
-                const member = engineRequest ? null : teamAuth.resolveSession(req);
+                const member = engineRequest ? null : auditMember;
                 return { engineRequest, teamEnabled: teamAuth.enabled, ...(member ? { displayName: member.displayName, userId: member.userId } : {}) };
               })(), memberScope);
               if (!handled) json(res, 404, { error: "Not found" });
@@ -756,6 +836,11 @@ export function registerDashboardCommand(program: Command): void {
             sendFile(res, join(assetDir, "index.html"), controlToken);
           } catch (err) {
             if (res.headersSent) { res.destroy(); return; }
+            if (isServiceUnavailable(err)) {
+              res.setHeader("Retry-After", "5");
+              json(res, 503, { error: SERVICE_UNAVAILABLE_MESSAGE, code: "service_unavailable" });
+              return;
+            }
             json(res, errorStatusCode(err), { error: err instanceof Error ? err.message : "Web application request failed." });
           }
         });
@@ -838,7 +923,7 @@ export function registerDashboardCommand(program: Command): void {
           void drained.then(() => {
           stopHostReconnect?.(); hostRepairAbort.abort();
           services.remoteProviderRelays.dispose();
-          void localProviderSessions.dispose().then(() => { modelBackends.dispose(); backends.dispose(); return engine?.dispose(); }).then(() => sentinels.dispose()).then(() => auditSink?.stop()).then(() => siemPush?.stop()).then(() => haDrain).then(() => ha?.close()).then(() => consoleGateway.closeAll()).then(() => workflows.dispose()).finally(() => {
+          void localProviderSessions.dispose().then(() => { modelBackends.dispose(); backends.dispose(); return engine?.dispose(); }).then(() => sentinels.dispose()).then(() => auditSink?.stop()).then(() => siemPush?.stop()).then(() => haDrain).then(() => sharedFindings()?.stop()).then(() => haFindings?.close()).then(() => ha?.close()).then(() => threadReplicator?.shutdown(() => consoleGateway.closeAll())).then(() => haSessions?.store.close()).then(() => consoleGateway.closeAll()).then(() => workflows.dispose()).finally(() => {
             operator.dispose();
             closeSharedDbs();
             github.dispose();
@@ -870,6 +955,9 @@ export function registerDashboardCommand(program: Command): void {
         startupOperator?.dispose();
         startupGitHub?.dispose();
         await engine?.dispose().catch(() => {});
+        await sharedFindings()?.stop().catch(() => {});
+        configureSharedFindings(undefined);
+        await haFindings?.close().catch(() => {});
         await ha?.close().catch(() => {});
         startupAssetCleanup?.();
         throw error;

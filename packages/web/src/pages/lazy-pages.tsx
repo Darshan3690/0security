@@ -17,12 +17,15 @@ const loaders = {
   sentinels: () => import("@/pages/sentinels-page"),
   extensions: () => import("@/pages/extensions-page"),
   skillCatalog: () => import("@/pages/skill-catalog-detail-page"),
+  optimization: () => import("@/pages/optimization-page"),
   evaluations: () => import("@/pages/evaluations-page"),
+  inventory: () => import("@/pages/inventory-page"),
   reports: () => import("@/pages/reports-page"),
   runs: () => import("@/pages/runs-page"),
   redteam: () => import("@/pages/redteam-page"),
   redteamSetup: () => import("@/pages/redteam-setup-page"),
   redteamLibrary: () => import("@/pages/redteam-library-page"),
+  redteamTraces: () => import("@/pages/redteam-traces-page"),
   modelScans: () => import("@/pages/model-scan-page"),
   prompts: () => import("@/pages/prompts-page"),
 } as const;
@@ -56,16 +59,22 @@ export const SentinelsPage = lazyRoute(() => loaders.sentinels().then((m) => m.S
 export const SentinelPage = lazyRoute(() => loaders.sentinels().then((m) => m.SentinelPage));
 export const ExtensionsPage = lazyRoute(() => loaders.extensions().then((m) => m.ExtensionsPage));
 export const SkillCatalogDetailPage = lazyRoute(() => loaders.skillCatalog().then((m) => m.SkillCatalogDetailPage));
+export const OptimizationPage = lazyRoute(() => loaders.optimization().then(m => m.OptimizationPage));
 export const EvaluationsPage = lazyRoute(() => loaders.evaluations().then(m => m.EvaluationsPage));
+export const InventoryPage = lazyRoute(() => loaders.inventory().then((m) => m.InventoryPage));
 export const ReportsPage = lazyRoute(() => loaders.reports().then((m) => m.ReportsPage));
 export const RunsPage = lazyRoute(() => loaders.runs().then((m) => m.RunsPage));
 export const RedteamRunsPage = lazyRoute(() => loaders.redteam().then((m) => m.RedteamRunsPage));
 export const RedteamRunPage = lazyRoute(() => loaders.redteam().then((m) => m.RedteamRunPage));
+export const RedteamProofPage = lazyRoute(() => loaders.redteam().then((m) => m.RedteamProofPage));
+export const RedteamProofsPage = lazyRoute(() => loaders.redteam().then((m) => m.RedteamProofsPage));
 export const RedteamSetupPage = lazyRoute(() => loaders.redteamSetup().then((m) => m.RedteamSetupPage));
 export const RedteamPromptsPage = lazyRoute(() => loaders.redteamLibrary().then((m) => m.RedteamPromptsPage));
 export const RedteamPromptPage = lazyRoute(() => loaders.redteamLibrary().then((m) => m.RedteamPromptPage));
 export const RedteamDatasetsPage = lazyRoute(() => loaders.redteamLibrary().then((m) => m.RedteamDatasetsPage));
 export const RedteamDatasetPage = lazyRoute(() => loaders.redteamLibrary().then((m) => m.RedteamDatasetPage));
+export const RedteamDatasetFilePage = lazyRoute(() => loaders.redteamLibrary().then((m) => m.RedteamDatasetFilePage));
+export const RedteamTracesPage = lazyRoute(() => loaders.redteamTraces().then((m) => m.RedteamTracesPage));
 export const ModelScansPage = lazyRoute(() => loaders.modelScans().then((m) => m.ModelScansPage));
 export const ModelScanPage = lazyRoute(() => loaders.modelScans().then((m) => m.ModelScanPage));
 export const PromptsPage = lazyRoute(() => loaders.prompts().then((m) => m.PromptsPage));
@@ -92,9 +101,11 @@ export function routeForPath(pathname: string): RouteName | undefined {
     case "extensions": return "extensions";
     case "findings": return "findings";
     case "computers": return "workers";
+    case "supply-chain": case "cryptography": return "inventory";
     case "reports": return "reports";
     case "runs": return "runs";
-    case "redteam": return second === "reports" ? "evaluations" : second === "setup" ? "redteamSetup" : second === "prompts" || second === "datasets" ? "redteamLibrary" : second === "models" ? "modelScans" : "redteam";
+    case "redteam": return second === "reports" ? "evaluations" : second === "setup" ? "redteamSetup" : second === "prompts" || second === "datasets" ? "redteamLibrary" : second === "models" ? "modelScans" : second === "traces" ? "redteamTraces" : "redteam";
+    case "optimization": return "optimization";
     case "prompts": return "prompts";
     default: return undefined;
   }

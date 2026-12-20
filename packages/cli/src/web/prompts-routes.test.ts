@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -28,7 +28,7 @@ describe("prompt routes", () => {
     root = mkdtempSync(join(tmpdir(), "prompts-routes-"));
     mkdirSync(join(root, "prompts"));
     writeFileSync(join(root, "prompts", "greet.yaml"), FILE);
-    handle = await serve({ root, actor: req => req.headers["x-test-user"] as string | undefined });
+    handle = await serve({ root, actor: req => req.headers["x-test-user"] as string | undefined, teams: () => ["support"] });
   });
   afterAll(async () => { await handle.close(); rmSync(root, { recursive: true, force: true }); });
 
@@ -86,5 +86,66 @@ describe("prompt routes", () => {
     const answer = await (await fetch(`${handle.base}/api/prompts/greet/results`)).json() as { versions: { version: string; pass: number; fail: number }[]; runs: number };
     expect(answer.runs).toBe(1);
     expect(answer.versions).toMatchObject([{ version, pass: 1, fail: 1 }]);
+  });
+
+  it("records only the reviewed suggestion from a visible matched run and leaves promotion explicit", async () => {
+    const runs = join(root, ".redteam", "runs");
+    mkdirSync(runs, { recursive: true });
+    writeFileSync(join(root, "prompts", "reply.yaml"), "template: Hello {{who}}.\nmodel: example\n");
+    const base = `${handle.base}/api/prompts/reply`;
+    const { version: sourceVersion } = await (await post(`${base}/labels`, { label: "production", version: "current" })).json() as { version: string };
+    const id = "20261210T100001Z-abcdef13";
+    const body = { runId: id, promptId: "variant", template: "Welcome {{who}}!", sourceVersion };
+    const save = (team = "support", target = "t", template = body.template) => {
+      const cell = { case: "c", target: "t", status: "pass", input: "x", assertions: [] };
+      const results = {
+        schema: "0.redteam.eval.v1", toolVersion: "x", configHash: "h", configPath: "redteam.yaml", startedAt: "2026-12-10T10:00:00Z", completedAt: "2026-12-10T10:00:01Z", minPass: 1, stopped: false, exitCode: 0,
+        targets: [{ target: "t", kind: "chat", total: 2, pass: 2, fail: 0, inconclusive: 0, passRate: 1, verdict: "pass" }],
+        cells: [{ ...cell, prompt: "baseline", promptRef: "reply:production", promptVersion: sourceVersion }, { ...cell, prompt: "variant", target }],
+        suggestedPrompts: [{ from: "baseline", id: "variant", template }], warnings: [],
+      };
+      writeFileSync(join(runs, `${id}.json`), JSON.stringify({ schema: "0.redteam.run.v1", id, team, kind: "eval", createdAt: "2026-12-10T10:00:01Z", configHash: "h", configFile: "redteam.yaml", summary: { total: 2, failed: 0, passed: 2, inconclusive: 0, passRate: 1, targets: ["t"] }, results }));
+    };
+    const url = `${base}/candidate`;
+    save("private");
+    expect((await post(url, body)).status).toBe(404);
+    expect(await (await fetch(`${base}/results`)).json()).toMatchObject({ versions: [] });
+    save("support", "other");
+    expect((await post(url, body)).status).toBe(409);
+    save("support", "t", "Wrong {{variable}}.");
+    expect((await post(url, { ...body, template: "Wrong {{variable}}." })).status).toBe(422);
+    save();
+    expect((await post(url, { ...body, template: "Changed" })).status).toBe(409);
+    const candidate = await (await post(url, body)).json() as { version: string };
+    expect(candidate).toMatchObject({ created: true });
+    expect(await (await post(url, body)).json()).toMatchObject({ created: false, version: candidate.version });
+    expect(await (await fetch(`${base}?version=${candidate.version}`)).json()).toMatchObject({ template: body.template, model: "example" });
+    expect(await (await fetch(base)).json()).toMatchObject({ version: sourceVersion });
+    expect(await (await fetch(`${base}?label=production`)).json()).toMatchObject({ version: sourceVersion });
+    expect(await (await post(`${base}/labels`, { label: "production", version: candidate.version })).json()).toMatchObject({ previous: sourceVersion });
+    expect(await (await post(`${base}/rollback`, { label: "production" })).json()).toMatchObject({ version: sourceVersion });
+  });
+
+  it("refuses a version log or versions folder that is a symbolic link, also a dangling one", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "prompts-outside-"));
+    const project = mkdtempSync(join(tmpdir(), "prompts-link-"));
+    const own = await serve({ root: project, actor: () => "ana", teams: () => ["support"] });
+    try {
+      mkdirSync(join(project, "prompts", ".versions"), { recursive: true });
+      writeFileSync(join(project, "prompts", "evil.yaml"), FILE.replace("greet", "evil"));
+      symlinkSync(join(outside, "planted.jsonl"), join(project, "prompts", ".versions", "evil.jsonl"));
+      for (const [path, body] of [["commit", {}], ["labels", { label: "production", version: "current" }], ["rollback", { label: "production" }]] as const) {
+        expect((await post(`${own.base}/api/prompts/evil/${path}`, body)).status).toBeGreaterThanOrEqual(400);
+      }
+      expect(existsSync(join(outside, "planted.jsonl"))).toBe(false);
+      writeFileSync(join(outside, "secret.jsonl"), "secret\n");
+      rmSync(join(project, "prompts", ".versions", "evil.jsonl"));
+      symlinkSync(join(outside, "secret.jsonl"), join(project, "prompts", ".versions", "evil.jsonl"));
+      expect((await fetch(`${own.base}/api/prompts/evil/history`)).status).toBe(400);
+      rmSync(join(project, "prompts", ".versions"), { recursive: true });
+      symlinkSync(join(outside, "gone"), join(project, "prompts", ".versions"));
+      expect((await post(`${own.base}/api/prompts/evil/commit`, {})).status).toBe(400);
+      expect(existsSync(join(outside, "gone"))).toBe(false);
+    } finally { await own.close(); rmSync(project, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
   });
 });

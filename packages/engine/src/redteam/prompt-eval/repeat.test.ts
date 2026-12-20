@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { foldAttempts, summarizeAttempts } from "./repeat.js";
-import { runEvals, type EvalTargetRun } from "./run.js";
+import { runEvals, type CheckpointCell, type EvalTargetRun } from "./run.js";
 import { buildResults, renderEvalReport } from "./report.js";
 import { renderEvalHtml } from "./report-html.js";
 import { validateEvals, type EvalsConfig } from "./schema.js";
@@ -46,6 +46,33 @@ describe("foldAttempts", () => {
 });
 
 describe("runEvals with repeat", () => {
+  it("overrides a suite repeat in either direction and bypasses cache only for repeated requests", async () => {
+    const config = evals(3);
+    config.cases[0]!.options = { repeat: 3 };
+    config.cases[1]!.options = { repeat: 1 };
+    const target = scripted(["ok", "nope", "ok"]);
+    let reads = 0;
+    const cache: EvalResponseCache = { get: () => { reads++; return { reply: "ok" }; }, set: () => {} };
+    const { cells } = await runEvals({ evals: config, targets: [target], repeat: 2, cache });
+    expect(reads).toBe(1);
+    expect(target.calls).toBe(5);
+    expect(cells.map(cell => cell.repeat?.runs)).toEqual([3, undefined, 2]);
+    expect(cells[0]!.repeat?.flaky).toBe(true);
+    for (const format of ["text", "md"] as const) expect(renderEvalReport(results(cells, 2), format)).toContain("Repeat counts vary");
+    expect(renderEvalHtml(results(cells, 2))).toContain("Repeat counts vary");
+  });
+
+  it("validates and inherits repeat options", () => {
+    const config = evals(2);
+    config.cases[0]!.options = { repeat: 1 };
+    const normalized = validateEvals({ ...config, defaultTest: { options: { repeat: 3 } } }, []);
+    expect(normalized?.cases.map(item => item.options?.repeat)).toEqual([1, 3]);
+    for (const repeat of [0, 51, 1.5, "2"]) {
+      const problems: string[] = [];
+      validateEvals({ ...config, defaultTest: { options: { repeat } } }, problems);
+      expect(problems.join(" ")).toContain("defaultTest.options.repeat");
+    }
+  });
   it("sends each cell N times and records every attempt", async () => {
     const target = scripted(["ok", "nope", "ok", "ok", "ok", "ok"]);
     const out = await runEvals({ evals: evals(2), targets: [target], repeat: 3 });
@@ -89,6 +116,27 @@ describe("runEvals with repeat", () => {
   });
 });
 
+describe("repeat with cross-cell checks", () => {
+  const flaky = (name: string, failOn: number): EvalTargetRun => {
+    let calls = 0;
+    return { name, kind: "chat", send: async () => (++calls === failOn ? { ok: false as const, error: "HTTP 500" } : { ok: true as const, reply: `ok ${name}` }) };
+  };
+  for (const type of ["max-score", "select-best"] as const) {
+    it(`a ${type} cell is never a pass when a later attempt did not finish`, async () => {
+      const config: EvalsConfig = { prompts: [{ id: "p", template: "Q" }], cases: [{ id: "c", vars: {}, assert: [{ type: "contains", value: "ok" }, { type } as EvalsConfig["cases"][number]["assert"][number]] }], thresholds: { minPass: 1 } };
+      const select = async ({ candidates }: { candidates: { label: string; text: string }[] }) => ({ best: candidates.find(c => c.text === "ok a")!.label, reason: "fine" });
+      const saved = new Map<number, CheckpointCell>();
+      const options = { evals: config, targets: [flaky("a", 2), flaky("b", 0)], repeat: 2, select };
+      const { cells } = await runEvals({ ...options, checkpoint: { restore: () => new Map(), save: (i, cell) => saved.set(i, structuredClone(cell)) } });
+      const resumed = await runEvals({ ...options, checkpoint: { restore: () => saved, save: () => { throw new Error("already completed"); } } });
+      expect(resumed.cells).toEqual(cells);
+      const a = cells.find(cell => cell.target === "a")!;
+      expect(a.repeat).toMatchObject({ pass: 0, inconclusive: 2 });
+      expect(a.status).toBe("inconclusive");
+    });
+  }
+});
+
 describe("repeat in reports", () => {
   it("shows pass rate and the flaky flag in text, markdown, JSON and HTML", async () => {
     const out = await runEvals({ evals: evals(2), targets: [scripted(["ok", "nope", "ok"])], repeat: 3 });
@@ -130,5 +178,31 @@ describe("evals.repeat", () => {
       validateEvals(yaml(bad), p);
       expect(p.some(x => x.startsWith("evals.repeat:"))).toBe(true);
     }
+  });
+});
+
+describe("eval cost provenance", () => {
+  it("distinguishes provider charges, calculated prices and unknown prices", async () => {
+    const usage = { prompt: 1000, completion: 1000, total: 2000 };
+    const targets: EvalTargetRun[] = ["reported", "estimated", "unknown"].map(name => ({
+      name, kind: "chat", send: async () => ({ ok: true, reply: "ok", usage, model: name, ...(name === "reported" ? { costUsd: 0 } : {}) }),
+    }));
+    const { cells } = await runEvals({ evals: evals(), targets, pricing: { estimated: { input: 10, output: 10 } } });
+    expect(cells.find(c => c.target === "reported")).toMatchObject({ costSource: "reported", costUsd: 0 });
+    expect(cells.find(c => c.target === "estimated")).toMatchObject({ costSource: "estimated", costUsd: 0.02 });
+    expect(cells.find(c => c.target === "unknown")?.costUsd).toBeUndefined();
+  });
+
+  it("does not report partial costs as totals across attempts or turns", async () => {
+    const base = { status: "pass" as const, assertions: [] };
+    expect(foldAttempts([{ ...base, costUsd: 1 }, base]).costUsd).toBeUndefined();
+    const config = evals();
+    config.cases[0]!.turns = [{ content: "next" }];
+    config.cases[0]!.assert = [{ type: "max-cost", value: 1 }];
+    const target = scripted([]);
+    target.converse = () => ({ send: async () => ({ ok: true, reply: "ok", ...(target.calls++ ? { costUsd: 0.1 } : {}) }) });
+    const { cells } = await runEvals({ evals: config, targets: [target] });
+    expect(cells[0]?.costUsd).toBeUndefined();
+    expect(cells[0]?.status).toBe("inconclusive");
   });
 });

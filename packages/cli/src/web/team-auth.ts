@@ -6,7 +6,11 @@ import { z } from "zod";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { TeamAuthError } from "./team-auth-error.js";
 import { TeamSaml, samlConfigSchema, validateSamlConfig } from "./team-saml.js";
-import { ScimTable, TeamUserConflictError, type TeamUserRow, type TeamUserTable } from "@0/engine/storage";
+import {
+  MemoryAuthStateStore, MemoryCounterStore, MemorySessionStore, ScimTable, SqliteScimStore, SqliteTeamUserStore, TeamUserConflictError, TeamUserTable,
+  scimStoreFromTable, teamUserStoreFromTable,
+  type AuthStateStore, type CounterStore, type ScimGroupRecord, type ScimStore, type SessionStore, type TeamUserRow, type TeamUserStore,
+} from "@0/engine/storage";
 import { BUILT_IN_ROLES, hasFeature, teamSeatDenial, teamSeatLimit, nearestBuiltInRole, parseScope, parseTeams, resolveRoles, roleFromGroups, scopePatterns, targetFilter, teamsOf, type Permission, type RoleDefinition, type RoleScope, type TeamDefinition } from "../enterprise-bridge.js";
 
 const scrypt = promisify(scryptCallback);
@@ -106,18 +110,25 @@ export class TeamAuth {
   private readonly now: () => number;
   /** Live accounts. The server database is the source of truth once a store is attached; until then the file users. */
   private readonly users = new Map<string, TeamUserRow>();
-  private table?: TeamUserTable;
-  private scimTable?: ScimTable;
+  private table?: TeamUserStore;
+  private scimTable?: ScimStore;
+  /** SCIM groups cached for team membership. Refreshed from the store on attach, SCIM writes and session resolve. */
+  private scimGroupsCache: ScimGroupRecord[] = [];
   private roles: Map<string, RoleDefinition>;
-  private readonly sessions = new Map<string, { userId: string; expires: number; role?: string; groups?: string[] }>();
+  private sessions: SessionStore = new MemorySessionStore();
+  /** Set by the server when sessions live in the shared database, so a workspace created later uses the same store. */
+  sessionStoreFactory?: () => { sessions: SessionStore; state: AuthStateStore; counters: CounterStore };
   private teams?: Record<string, TeamDefinition>;
   private readonly saml?: TeamSaml;
-  private readonly pending = new Map<string, { nonce: string; verifier: string; browser: string; expires: number }>();
-  private readonly attempts = new Map<string, { count: number; expires: number }>();
+  private readonly pending: AuthStateStore;
+  private readonly attempts: CounterStore;
   private discovery?: Discovery;
   private keys?: ReturnType<typeof createRemoteJWKSet>;
   private readonly dummyHash: Promise<string>;
-  constructor(options: { configPath?: string; config?: TeamConfig; origin: string; now?: () => number }) {
+  constructor(options: { configPath?: string; config?: TeamConfig; origin: string; now?: () => number; sessions?: SessionStore; state?: AuthStateStore; counters?: CounterStore }) {
+    if (options.sessions) this.sessions = options.sessions;
+    this.pending = options.state ?? new MemoryAuthStateStore();
+    this.attempts = options.counters ?? new MemoryCounterStore();
     this.origin = new URL(options.origin).origin; this.now = options.now ?? Date.now;
     this.roles = new Map(Object.entries(BUILT_IN_ROLES));
     const source = options.config ?? (options.configPath ? JSON.parse(readFileSync(options.configPath, "utf8")) as unknown : undefined);
@@ -144,7 +155,7 @@ export class TeamAuth {
       }
       if (this.config.saml) {
         validateSamlConfig(this.config.saml, this.origin);
-        this.saml = new TeamSaml(this.config.saml, { now: this.now, cookie: (name, value, seconds) => this.cookie(name, value, seconds), findMember: nameId => { const user = this.config!.users.find(row => row.samlNameId === nameId); return user ? { id: user.id, role: this.users.get(user.id)?.role ?? user.role } : undefined; }, roleRank: role => this.roles.get(role)?.permissions.length ?? 0 });
+        this.saml = new TeamSaml(this.config.saml, { now: this.now, cookie: (name, value, seconds) => this.cookie(name, value, seconds), findMember: nameId => { const user = this.config!.users.find(row => row.samlNameId === nameId); return user ? { id: user.id, role: this.users.get(user.id)?.role ?? user.role } : undefined; }, roleRank: role => this.roles.get(role)?.permissions.length ?? 0, ...(options.state ? { state: options.state } : {}) });
       }
     }
     this.dummyHash = hashTeamPassword(opaque());
@@ -171,7 +182,7 @@ export class TeamAuth {
    */
   private teamsFor(identity: TeamIdentity, groups: readonly string[] | undefined): string[] | null {
     if (!this.teams || identity.permissions.includes("users.manage")) return null;
-    const scimGroups = this.scimTable?.listGroups().filter(group => group.memberIds.includes(identity.userId)).map(group => group.displayName) ?? [];
+    const scimGroups = this.scimGroupsCache.filter(group => group.memberIds.includes(identity.userId)).map(group => group.displayName);
     return teamsOf(identity.userId, [...(groups ?? []), ...scimGroups], this.teams);
   }
   /** Team names of the configuration, sorted; empty when teams are off. */
@@ -202,20 +213,44 @@ export class TeamAuth {
    * Move the accounts into the server database. Accounts in the configuration file that the database does
    * not know yet are added; accounts already in the database are never changed by the file. After this call
    * the database is the source of truth and every change is stored as it happens.
+   * When `scim` is omitted and `table` is a SQLite store, SCIM tokens and groups open on the same file.
    */
-  attachStore(table: TeamUserTable): { imported: number; total: number } {
+  async attachStore(table: TeamUserStore | TeamUserTable, scim?: ScimStore): Promise<{ imported: number; total: number }> {
     if (!this.config) throw new TeamAuthError("Team sign-in is not configured", 404);
-    const added = table.importMissing(this.config.users.map(user => ({ id: user.id, name: user.name, role: user.role, passwordHash: user.passwordHash ?? null, oidcSub: user.oidcSub ?? null, source: "file" as const })));
-    this.table = table; this.scimTable?.close(); this.scimTable = new ScimTable(table.databasePath); this.users.clear();
-    const rows = table.list();
+    const users: TeamUserStore = table instanceof TeamUserTable ? teamUserStoreFromTable(table) : table;
+    const added = await users.importMissing(this.config.users.map(user => ({ id: user.id, name: user.name, role: user.role, passwordHash: user.passwordHash ?? null, oidcSub: user.oidcSub ?? null, source: "file" as const })));
+    this.table = users;
+    await this.scimTable?.close();
+    if (scim) this.scimTable = scim;
+    else if (table instanceof SqliteTeamUserStore) this.scimTable = new SqliteScimStore(table.databasePath);
+    else if (table instanceof TeamUserTable) this.scimTable = scimStoreFromTable(new ScimTable(table.databasePath));
+    else throw new TeamAuthError("SCIM needs its own store when team accounts are not on SQLite", 500);
+    this.users.clear();
+    const rows = await users.list();
     for (const row of rows) this.users.set(row.id, row);
-    for (const [id, session] of this.sessions) if (!this.users.has(session.userId)) this.sessions.delete(id);
+    this.scimGroupsCache = await this.scimTable.listGroups();
+    await this.sessions.deleteUsersNotIn([...this.users.keys()]);
     return { imported: added.length, total: rows.length };
   }
   /** Close the database connection, if a store is attached. */
-  closeStore(): void { this.table?.close(); this.table = undefined; this.scimTable?.close(); this.scimTable = undefined; }
+  closeStore(): void {
+    void this.table?.close(); this.table = undefined;
+    void this.scimTable?.close(); this.scimTable = undefined;
+    this.scimGroupsCache = [];
+  }
   /** SCIM tokens and groups. Undefined until the accounts are in the database. */
-  get scim(): ScimTable | undefined { return this.scimTable; }
+  get scim(): ScimStore | undefined { return this.scimTable; }
+  private async refreshScimGroups(): Promise<void> {
+    this.scimGroupsCache = this.scimTable ? await this.scimTable.listGroups() : [];
+  }
+  /** Reload every account and SCIM group from the store, so a change another replica made is seen before this one reads or writes accounts. */
+  async refreshAccounts(): Promise<void> {
+    if (!this.table) return;
+    const rows = await this.table.list();
+    this.users.clear();
+    for (const row of rows) this.users.set(row.id, row);
+    await this.refreshScimGroups();
+  }
   /** Trusted server configuration only; never serialize this through a browser API. */
   snapshotConfig(): TeamConfig {
     if (!this.config) throw new TeamAuthError("Team sign-in is not configured", 404);
@@ -236,7 +271,9 @@ export class TeamAuth {
    * Change the role or the scope of one account. The caller has checked the license and the permission.
    * Returns what changed, for the audit log. Never leaves the workspace without an account that can manage users.
    */
-  setAccess(userId: string, change: { role?: string; scope?: unknown }, actor?: TeamIdentity): { before: { role: string; scope: RoleScope | null }; after: { role: string; scope: RoleScope | null } } {
+  async setAccess(userId: string, change: { role?: string; scope?: unknown }, actor?: TeamIdentity): Promise<{ before: { role: string; scope: RoleScope | null }; after: { role: string; scope: RoleScope | null } }> {
+    // The last-manager check reads every account, so see the other replicas' changes first.
+    await this.refreshAccounts();
     const user = this.users.get(userId);
     if (!user) throw new TeamAuthError("No such account", 404);
     if (change.role !== undefined && !this.roles.has(change.role)) throw new TeamAuthError("Unknown role", 400);
@@ -273,10 +310,10 @@ export class TeamAuth {
       if (others.length === 0) throw new TeamAuthError("Keep at least one account that can manage users", 409);
     }
     const before = { role: user.role, scope: user.scopeJson ? parseScope(JSON.parse(user.scopeJson)) ?? null : null };
-    this.table?.updateAccess(userId, { role: next.role, roleSource: "admin", scopeJson: next.scopeJson });
+    if (this.table) await this.table.updateAccess(userId, { role: next.role, roleSource: "admin", scopeJson: next.scopeJson });
     this.users.set(userId, next);
     if (nextRole !== user.role) {
-      for (const session of this.sessions.values()) if (session.userId === userId) session.role = undefined;
+      await this.sessions.clearRoleForUser(userId);
     }
     return { before, after: { role: next.role, scope: next.scopeJson ? parseScope(JSON.parse(next.scopeJson)) ?? null : null } };
   }
@@ -293,37 +330,37 @@ export class TeamAuth {
   seatDenial(): string | null { return teamSeatDenial(this.seatsUsed()); }
   atMemberLimit(): boolean { return this.seatDenial() !== null; }
   private assertSeat(): void { const denial = this.seatDenial(); if (denial) throw new TeamAuthError(denial, 403, "seat_limit"); }
-  private store(input: TeamUserRow): TeamUserRow {
+  private async store(input: TeamUserRow): Promise<TeamUserRow> {
     const stamp = new Date(this.now()).toISOString();
     const row = { ...input, createdAt: input.createdAt || stamp, updatedAt: input.updatedAt || stamp };
-    try { this.table?.insert(row); }
+    try { if (this.table) await this.table.insert(row); }
     catch (error) { if (error instanceof TeamUserConflictError) throw new TeamAuthError(error.message, 409); throw error; }
     this.users.set(row.id, row); return row;
   }
   /** End every session of an account. Returns how many ended. */
-  revokeSessions(userId: string): number {
-    let count = 0;
-    for (const [id, session] of this.sessions) if (session.userId === userId) { this.sessions.delete(id); count++; }
-    return count;
+  async revokeSessions(userId: string): Promise<number> {
+    return this.sessions.deleteForUser(userId);
   }
   /** The accounts SCIM manages: the ones it created. Accounts from the team file or created by an owner are never listed. */
   scimAccounts(): TeamUserRow[] { return [...this.users.values()].filter(user => user.source === "scim" && !user.deleted); }
   scimAccount(id: string): TeamUserRow | undefined { const user = this.users.get(id); return user && user.source === "scim" && !user.deleted ? user : undefined; }
   /** Create an account for a person the identity provider assigned. It has no password. */
-  scimCreate(input: { userName: string; name: string; externalId: string | null; email: string | null; active: boolean }): TeamUserRow {
+  async scimCreate(input: { userName: string; name: string; externalId: string | null; email: string | null; active: boolean }): Promise<TeamUserRow> {
     if (input.active) this.assertSeat();
     const taken = [...this.users.values()].some(user => !user.deleted && user.source === "scim" && user.userName?.toLowerCase() === input.userName.toLowerCase());
     if (taken) throw new TeamAuthError("userName is already in use", 409);
     return this.store({ id: `scim-${randomBytes(10).toString("hex")}`, name: input.name, role: this.config?.scim?.defaultRole ?? "viewer", roleSource: "group", scopeJson: null, active: input.active, deleted: false, userName: input.userName, externalId: input.externalId, email: input.email, oidcIssuer: null, passwordHash: null, oidcSub: null, source: "scim", createdAt: "", updatedAt: "" });
   }
   /** Change the profile of a SCIM account. Ending the sessions of a disabled account is the caller's step. */
-  scimUpdate(id: string, change: { name?: string; active?: boolean; deleted?: boolean; userName?: string; externalId?: string | null; email?: string | null }): TeamUserRow {
+  async scimUpdate(id: string, change: { name?: string; active?: boolean; deleted?: boolean; userName?: string; externalId?: string | null; email?: string | null }): Promise<TeamUserRow> {
     const user = this.users.get(id);
     if (!user) throw new TeamAuthError("No such account", 404);
     // Switching a disabled account back on takes a seat, so it is held to the same number as a new account.
     if (change.active === true && !user.active && !user.deleted) this.assertSeat();
     if (change.userName !== undefined && [...this.users.values()].some(row => row.id !== id && !row.deleted && row.source === "scim" && row.userName?.toLowerCase() === change.userName!.toLowerCase())) throw new TeamAuthError("userName is already in use", 409);
-    const next = this.table?.updateProfile(id, change) ?? { ...user, ...change, name: change.name ?? user.name, active: change.active ?? user.active, deleted: change.deleted ?? user.deleted, userName: change.userName ?? user.userName, externalId: change.externalId === undefined ? user.externalId : change.externalId, email: change.email === undefined ? user.email : change.email };
+    const next = this.table
+      ? (await this.table.updateProfile(id, change))!
+      : { ...user, ...change, name: change.name ?? user.name, active: change.active ?? user.active, deleted: change.deleted ?? user.deleted, userName: change.userName ?? user.userName, externalId: change.externalId === undefined ? user.externalId : change.externalId, email: change.email === undefined ? user.email : change.email };
     this.users.set(id, next);
     return next;
   }
@@ -337,8 +374,9 @@ export class TeamAuth {
    * Set the role of SCIM accounts from their SCIM groups: the first group in scim.groupRoles that holds the account, or
    * scim.defaultRole (viewer). Accounts an owner set by hand keep their role. Returns the changes, for the audit log.
    */
-  applyScimGroupRoles(): TeamRoleChange[] {
-    const groups = this.scimTable?.listGroups() ?? [];
+  async applyScimGroupRoles(): Promise<TeamRoleChange[]> {
+    const groups = this.scimTable ? await this.scimTable.listGroups() : this.scimGroupsCache;
+    this.scimGroupsCache = groups;
     const mapping = Object.entries(this.config?.scim?.groupRoles ?? {});
     const planned: Array<{ user: TeamUserRow; wanted: string }> = [];
     for (const user of this.scimAccounts()) {
@@ -354,7 +392,7 @@ export class TeamAuth {
     if (hadManager && !keepsManager) throw new TeamAuthError("This change would leave nobody able to manage users, so it was refused", 409);
     const changes: TeamRoleChange[] = [];
     for (const { user, wanted } of planned) {
-      this.table?.updateAccess(user.id, { role: wanted });
+      if (this.table) await this.table.updateAccess(user.id, { role: wanted });
       this.users.set(user.id, { ...user, role: wanted });
       changes.push({ userId: user.id, old: user.role, new: wanted, source: "scim-group" });
     }
@@ -366,34 +404,47 @@ export class TeamAuth {
     if (!FREE_ROLES.has(role) && !hasFeature("rbac")) throw new TeamAuthError(NEEDS_LICENSE, 403);
   }
   /** Called only after an owner-authorized member has been durably persisted. */
-  addMember(input: { id: string; name: string; role: string; passwordHash: string }): TeamIdentity {
+  async addMember(input: { id: string; name: string; role: string; passwordHash: string }): Promise<TeamIdentity> {
     if (!this.config) throw new TeamAuthError("Team sign-in is not configured", 404);
     const member = userSchema.extend({ passwordHash: z.string() }).parse(input);
     this.assertAssignableRole(member.role);
     if (!validHash(member.passwordHash)) throw new TeamAuthError("Invalid password hash", 400);
+    await this.refreshAccounts();
     if (this.users.has(member.id)) throw new TeamAuthError("That account ID already exists", 409);
     this.assertSeat();
     // The file snapshot follows the file (it backs the compare-and-swap digest); the database holds the account.
-    this.store({ ...fileRow(member), source: "local" });
+    await this.store({ ...fileRow(member), source: "local" });
     this.config.users.push(member);
     return this.lookupUser(member.id)!;
   }
-  resolveSessionId(id: string | undefined): TeamIdentity | null {
+  async resolveSessionId(id: string | undefined): Promise<TeamIdentity | null> {
     if (!id) return null;
-    const session = this.sessions.get(id);
-    if (!session || session.expires <= this.now()) { this.sessions.delete(id); return null; }
-    return this.lookupUser(session.userId, session.role, session.groups);
+    const session = await this.sessions.get(id, this.now());
+    if (!session) return null;
+    // Re-read this account from the store so a role or deprovisioning change on another replica is seen. Only this row:
+    // every API call and every presence frame comes through here. Paths that read the whole list (members, seats, the
+    // last manager) reload it themselves through refreshAccounts.
+    if (this.table) {
+      const row = await this.table.get(session.userId);
+      if (!row) { this.users.delete(session.userId); await this.sessions.delete(id); return null; }
+      this.users.set(row.id, row);
+      await this.refreshScimGroups();
+    }
+    const identity = this.lookupUser(session.userId, session.role, session.groups);
+    if (!identity) { await this.sessions.delete(id); return null; }
+    return identity;
   }
-  resolveSession(req: Pick<IncomingMessage, "headers">): TeamIdentity | null { return this.resolveSessionId(getSessionId(req)); }
-  status(req: Pick<IncomingMessage, "headers">) {
-    return { enabled: this.enabled, ...(this.config ? { workspace: this.config.workspace } : {}), user: this.resolveSession(req), sso: !!this.config?.oidc, ...(this.saml ? { saml: true } : {}) };
+  resolveSession(req: Pick<IncomingMessage, "headers">): Promise<TeamIdentity | null> { return this.resolveSessionId(getSessionId(req)); }
+  async status(req: Pick<IncomingMessage, "headers">) {
+    return { enabled: this.enabled, ...(this.config ? { workspace: this.config.workspace } : {}), user: await this.resolveSession(req), sso: !!this.config?.oidc, ...(this.saml ? { saml: true } : {}) };
   }
-  private issueSession(userId: string, role?: string, groups?: readonly string[]) {
-    for (const [id, session] of this.sessions) if (session.expires <= this.now()) this.sessions.delete(id);
-    if (this.sessions.size >= 10000) throw new TeamAuthError("Session capacity reached", 503);
+  private async issueSession(userId: string, role?: string, groups?: readonly string[]) {
+    await this.sessions.deleteExpired(this.now());
+    if (await this.sessions.count(this.now()) >= 10000) throw new TeamAuthError("Session capacity reached", 503);
     // Sign-in groups are kept only when teams are on: they decide team membership for the life of the session.
     const kept = this.teams && groups?.length ? groups.filter(group => typeof group === "string").slice(0, 1000) : [];
-    const sessionId = opaque(); this.sessions.set(sessionId, { userId, expires: this.now() + SESSION_MS, ...(role ? { role } : {}), ...(kept.length ? { groups: kept } : {}) });
+    const sessionId = opaque();
+    await this.sessions.create({ id: sessionId, userId, expiresAt: this.now() + SESSION_MS, ...(role ? { role } : {}), ...(kept.length ? { groups: kept } : {}) }, this.now());
     return { sessionId, user: this.lookupUser(userId, role, kept)!, setCookie: this.cookie(COOKIE, sessionId, SESSION_MS / 1000) };
   }
   async login(input: unknown, rateKey = "local") {
@@ -402,17 +453,27 @@ export class TeamAuth {
     if (!parsed.success) throw new TeamAuthError("User ID and password are required", 400);
     // Rate key must come from the server socket, never a request identity or forwarding header.
     const key = rateKey;
-    for (const [id, row] of this.attempts) if (row.expires <= this.now()) this.attempts.delete(id);
-    const attempt = this.attempts.get(key) ?? { count: 0, expires: this.now() + 60_000 };
-    if (attempt.count >= 10 || this.attempts.size >= 10000) throw new TeamAuthError("Too many sign-in attempts; try again shortly", 429);
-    attempt.count++; this.attempts.set(key, attempt);
+    const t = this.now();
+    await this.attempts.deleteEnded("team-login", t);
+    // Check and count in one step on the store, so parallel attempts on any replica cannot pass the limit together.
+    let refused = await this.attempts.size("team-login") >= 10000;
+    if (!refused) {
+      await this.attempts.update("team-login", key, stored => {
+        const attempt = stored && stored.windowEnd > t ? { ...stored } : { count: 0, windowEnd: t + 60_000, lockedUntil: 0 };
+        if (attempt.count >= 10) { refused = true; return stored; }
+        attempt.count++;
+        return attempt;
+      });
+    }
+    if (refused) throw new TeamAuthError("Too many sign-in attempts; try again shortly", 429);
+    await this.refreshAccounts();
     const user = this.users.get(parsed.data.userId);
     const matches = await passwordMatches(parsed.data.password, user?.passwordHash ?? await this.dummyHash);
     if (!user?.passwordHash || !user.active || user.deleted || !matches) throw new TeamAuthError("Invalid user ID or password");
     return this.issueSession(user.id);
   }
-  logout(req: Pick<IncomingMessage, "headers">): { setCookie: string } {
-    const id = getSessionId(req); if (id) this.sessions.delete(id);
+  async logout(req: Pick<IncomingMessage, "headers">): Promise<{ setCookie: string }> {
+    const id = getSessionId(req); if (id) await this.sessions.delete(id);
     return { setCookie: this.cookie(COOKIE, "", 0) };
   }
   private requireProviderURL(value: string): URL {
@@ -432,10 +493,10 @@ export class TeamAuth {
   }
   async beginSSO(): Promise<{ url: string; setCookie: string }> {
     const discovery = await this.getDiscovery(); const oidc = this.config!.oidc!;
-    for (const [id, pending] of this.pending) if (pending.expires <= this.now()) this.pending.delete(id);
-    if (this.pending.size >= 1000) throw new TeamAuthError("Too many pending sign-ins", 429);
+    await this.pending.deleteExpired("oidc-pending", this.now());
+    if (await this.pending.count("oidc-pending", this.now()) >= 1000) throw new TeamAuthError("Too many pending sign-ins", 429);
     const state = opaque(), nonce = opaque(), verifier = opaque(), browser = opaque();
-    this.pending.set(state, { nonce, verifier, browser, expires: this.now() + SSO_MS });
+    await this.pending.put("oidc-pending", state, { nonce, verifier, browser }, this.now() + SSO_MS, this.now());
     const url = new URL(discovery.authorization_endpoint);
     for (const [key, value] of Object.entries({ response_type: "code", scope: [...new Set(["openid", "profile", "email", ...(oidc.scopes ?? [])])].join(" "), client_id: oidc.clientId, redirect_uri: oidc.redirectUri, state, nonce, code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" })) url.searchParams.set(key, value);
     return { url: url.href, setCookie: this.cookie(SSO_COOKIE, browser, SSO_MS / 1000) };
@@ -446,20 +507,22 @@ export class TeamAuth {
    * one unlinked account may match. Nothing else links: not an unverified email, not preferred_username, and never an
    * account that already belongs to another subject. After the link, only the subject and issuer match.
    */
-  private linkScimAccount(issuer: string, claims: Record<string, unknown>): TeamUserRow | undefined {
+  private async linkScimAccount(issuer: string, claims: Record<string, unknown>): Promise<TeamUserRow | undefined> {
     if (claims.email_verified !== true || typeof claims.email !== "string" || claims.email.trim() === "" || typeof claims.sub !== "string" || claims.sub === "") return undefined;
     const email = claims.email.trim().toLowerCase();
     const candidates = [...this.users.values()].filter(row => row.source === "scim" && row.active && !row.deleted && !row.oidcSub && [row.userName, row.email].some(value => value?.toLowerCase() === email));
     if (candidates.length !== 1) return undefined;
     const found = candidates[0]!;
     try {
-      const next = this.table?.updateProfile(found.id, { oidcSub: claims.sub, oidcIssuer: issuer }) ?? { ...found, oidcSub: claims.sub, oidcIssuer: issuer };
+      const next = this.table
+        ? (await this.table.updateProfile(found.id, { oidcSub: claims.sub, oidcIssuer: issuer }))!
+        : { ...found, oidcSub: claims.sub, oidcIssuer: issuer };
       this.users.set(found.id, next);
       return next;
     } catch { return undefined; } // the subject already belongs to another account
   }
   /** Create the account for a verified OIDC subject. The ID is derived from the subject, so it cannot collide with a local account ID. */
-  private provisionOidcUser(issuer: string, claims: { sub?: string; name?: unknown; preferred_username?: unknown; email?: unknown }, role: string, roleSource: "admin" | "group"): TeamUserRow {
+  private async provisionOidcUser(issuer: string, claims: { sub?: string; name?: unknown; preferred_username?: unknown; email?: unknown }, role: string, roleSource: "admin" | "group"): Promise<TeamUserRow> {
     const sub = claims.sub!;
     const id = sub.length <= 120 ? `oidc:${sub}` : `oidc:${createHash("sha256").update(sub).digest("hex").slice(0, 48)}`;
     const label = [claims.name, claims.preferred_username, claims.email].find((value): value is string => typeof value === "string" && value.trim() !== "");
@@ -467,10 +530,13 @@ export class TeamAuth {
     return this.store({ id, name, role, roleSource, scopeJson: null, active: true, deleted: false, userName: null, externalId: null, email: null, oidcIssuer: issuer, passwordHash: null, oidcSub: sub, source: "oidc", createdAt: "", updatedAt: "" });
   }
   async callback(params: URLSearchParams, req: Pick<IncomingMessage, "headers">) {
-    const state = params.get("state") ?? ""; const pending = this.pending.get(state);
+    const state = params.get("state") ?? ""; const found = await this.pending.get("oidc-pending", state, this.now());
+    const pending = found?.value as { nonce: string; verifier: string; browser: string } | undefined;
     const browser = parseCookies(req.headers.cookie)[SSO_COOKIE];
-    if (!pending || pending.expires <= this.now() || browser !== pending.browser) throw new TeamAuthError("Invalid or expired SSO sign-in");
-    this.pending.delete(state); // Consume even if exchange or verification fails; never permit replay.
+    if (!found || !pending || browser !== pending.browser) throw new TeamAuthError("Invalid or expired SSO sign-in");
+    await this.refreshAccounts();
+    // Consume even if exchange or verification fails; never permit replay. Only one caller gets the entry.
+    if (!await this.pending.take("oidc-pending", state, this.now())) throw new TeamAuthError("Invalid or expired SSO sign-in");
     const code = params.get("code"); if (!code || params.has("error")) throw new TeamAuthError("SSO sign-in was not completed");
     const discovery = await this.getDiscovery(); const oidc = this.config!.oidc!;
     const body = new URLSearchParams({ grant_type: "authorization_code", code, client_id: oidc.clientId, redirect_uri: oidc.redirectUri, code_verifier: pending.verifier });
@@ -484,7 +550,7 @@ export class TeamAuth {
     if (payload.nonce !== pending.nonce || (Array.isArray(payload.aud) && payload.aud.length > 1 && payload.azp !== oidc.clientId)) throw new TeamAuthError("SSO identity verification failed");
     let user = [...this.users.values()].find(row => row.oidcSub === payload.sub && (!row.oidcIssuer || row.oidcIssuer === oidc.issuer));
     // An account SCIM created has no OIDC subject yet. The first sign-in links it when the verified email or username matches.
-    if (!user && hasFeature("scim")) user = this.linkScimAccount(oidc.issuer, payload as Record<string, unknown>);
+    if (!user && hasFeature("scim")) user = await this.linkScimAccount(oidc.issuer, payload as Record<string, unknown>);
     if (user && (!user.active || user.deleted)) throw new TeamAuthError("This account has been disabled by your administrator", 403);
     let provisioned = false;
     // Group mapping is a paid feature. The role comes from the first mapped group the user is in.
@@ -495,30 +561,32 @@ export class TeamAuth {
       // Account creation on first sign-in is a paid feature. Without the license the sign-in stays "not a member".
       if (!hasFeature("rbac")) throw new TeamAuthError(`This SSO account is not a workspace member. Automatic account creation is set up, but ${NEEDS_LICENSE}`, 403);
       this.assertSeat();
-      user = this.provisionOidcUser(oidc.issuer, payload, mappedRole ?? oidc.jit.role, groupRoles ? "group" : "admin"); provisioned = true;
+      user = await this.provisionOidcUser(oidc.issuer, payload, mappedRole ?? oidc.jit.role, groupRoles ? "group" : "admin"); provisioned = true;
     }
     // An account whose role came from the groups follows the groups at every sign-in. An account an administrator set stays as set.
     if (user && !provisioned && groupRoles && user.roleSource === "group") {
       const wanted = mappedRole ?? oidc.jit?.role ?? "viewer";
       if (wanted !== user.role) {
         roleChange = { userId: user.id, old: user.role, new: wanted, source: "oidc-group" };
-        this.table?.updateAccess(user.id, { role: wanted });
+        if (this.table) await this.table.updateAccess(user.id, { role: wanted });
         user = { ...user, role: wanted }; this.users.set(user.id, user);
       }
     }
     if (!user) throw new TeamAuthError("This SSO account is not a workspace member", 403);
     const claim = (payload as Record<string, unknown>)[oidc.groupsClaim ?? "groups"];
-    const session = this.issueSession(user.id, undefined, typeof claim === "string" ? [claim] : Array.isArray(claim) ? claim.filter((group): group is string => typeof group === "string") : []);
+    const session = await this.issueSession(user.id, undefined, typeof claim === "string" ? [claim] : Array.isArray(claim) ? claim.filter((group): group is string => typeof group === "string") : []);
     return { ...session, provisioned, ...(roleChange ? { roleChange } : {}), setCookies: [session.setCookie, this.cookie(SSO_COOKIE, "", 0)], redirect: "/" };
   }
   // SAML sign-in (enterprise license). The checks live in team-saml.ts and the enterprise package.
   private requireSaml(): TeamSaml { if (!this.saml) throw new TeamAuthError("SAML sign-in is not configured", 404); return this.saml; }
   beginSAML(client = "") { return this.requireSaml().begin(client); }
-  samlAcs(form: { SAMLResponse?: unknown; RelayState?: unknown }) { return this.requireSaml().acs(form); }
+  async samlAcs(form: { SAMLResponse?: unknown; RelayState?: unknown }) { const saml = this.requireSaml(); await this.refreshAccounts(); return saml.acs(form); }
   samlMetadata() { return this.requireSaml().metadata(); }
-  samlComplete(ticket: string | null, req: Pick<IncomingMessage, "headers">) {
-    const done = this.requireSaml().complete(ticket, req);
-    const session = this.issueSession(done.userId, done.role, done.groups);
+  async samlComplete(ticket: string | null, req: Pick<IncomingMessage, "headers">) {
+    const saml = this.requireSaml();
+    await this.refreshAccounts();
+    const done = await saml.complete(ticket, req);
+    const session = await this.issueSession(done.userId, done.role, done.groups);
     return { ...session, setCookies: [session.setCookie, done.clearCookie], redirect: "/" };
   }
 }

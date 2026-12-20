@@ -10,7 +10,7 @@ export { classifierScores, EXTERNAL_TYPES, externalUrl, type ExternalFetch, type
 export { applyMaxScore, aggregateScore } from "./assertions/max-score.js";
 export { applySelectBest, selectorFromModel, SELECT_BEST_MAX, type EvalSelector, type SelectCandidate } from "./assertions/select-best.js";
 export { DEFAULT_EMBEDDINGS_ENV, mergeDefaultTest, validateDefaultTest, type EmbeddingsConfig, type EvalCaseOptions, type EvalDefaultTest } from "./schema.js";
-export { ASSERTION_DOCS, assertionHelp } from "./assertions/catalog.js";
+export { type AssertionDefinition, ASSERTION_REGISTRY, ASSERTION_DOCS, assertionHelp } from "./assertions/catalog.js";
 export { createGraderResolver, freeRubric, parseGraderFlag, validateGraderProvider, validateRubricPrompt, RUBRIC_PROMPT_REQUIRED, type GraderLookup, type GraderProvider } from "./assertions/grader.js";
 export { REFUSAL_PATTERNS, REFUSAL_WINDOW, refusalMatch } from "./assertions/refusal.js";
 export { cosineDense, lexicalSimilarity } from "./assertions/scores.js";
@@ -25,8 +25,9 @@ export { Limiter, LimiterStopped, MAX_HOLD_MS, type LimiterAdaptation, type Limi
 export { ADAPTIVE_DEFAULTS, AdaptiveConcurrency, type AdaptChange, type AdaptReason } from "../runner/adaptive.js";
 export { parseResetMs, rateLimitFromHeaders, rateLimitOf, remainingRatio, windowExhausted, type RateLimitSignal } from "../runner/rate-limit-headers.js";
 export { RETRY_DEFAULTS, RETRY_LIMITS, RETRY_OFF, backoffDelayMs, isTransientStatus, parseRetryAfter, sleepUnless, withRetry, type RetryDeps, type RetryOutcome, type RetryPolicy, type RetryVerdict } from "../runner/retry.js";
-export { CACHE_DEFAULTS, CACHE_LIMITS, DiskEvalCache, cacheKey, clearCacheDir, identityHash, type CachedReply, type EvalCacheOptions, type EvalResponseCache } from "../runner/cache.js";
+export { CACHE_DEFAULTS, CACHE_LIMITS, DiskEvalCache, MemoryEvalCache, cacheKey, clearCacheDir, identityHash, type CachedReply, type EvalCacheOptions, type EvalResponseCache } from "../runner/cache.js";
 export { CONCURRENCY_MAX, REPEAT_MAX, type EvalExecutionConfig } from "../runner/options.js";
+export { renderEvalXml } from "./report-xml.js";
 export { renderEvalHtml } from "./report-html.js";
 export { foldAttempts, summarizeAttempts, type EvalAttempt, type EvalRepeatSummary } from "./repeat.js";
 export { applyTransform, parseTransform, TRANSFORM_LIMITS, type TransformResult, type TransformStep } from "./transform.js";
@@ -49,3 +50,4 @@ export { importOpenAIEvals, isOpenAIEvalsRow, OPENAI_EVALS_LIMITS, OPENAI_EVALS_
 export { compareEvalBaseline, EVAL_BASELINE_SCHEMA, EVAL_BASELINE_VERSION, parseEvalBaseline, toEvalBaseline, type EvalBaseline, type RateEntry, type RateRegression } from "./regression.js";
 export { AGENT_MECHANICAL_TYPES, CALLS_MAX, TURNS_MAX, parseCalls, parseTurns, renderCalls, renderTranscript, type ConversationTurn, type RecordedCall as EvalToolCall } from "./assertions/agentic.js";
 export { CONVERSATION_TYPES, JUDGED_TYPES } from "./assertions/judged.js";
+export { checkDatasetName, DATASET_EXPORT_FORMATS, DATASET_HISTORY_DIR, DATASET_IMPORT_FORMATS, DATASET_NAME, DATASET_STORE_LIMITS, datasetConfigPath, datasetHash, DatasetStore, DatasetStoreError, DATASETS_DIR, exportCases, importCases, normalizeCase, parseCases, serializeCases, type DatasetCase, type DatasetDiff, type DatasetDocument, type DatasetExportFormat, type DatasetSummary, type DatasetVersion, type SaveOptions as DatasetSaveOptions } from "./dataset-store.js";

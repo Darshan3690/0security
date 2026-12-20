@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { CoverageLedger, LedgerCoordinator, osecDB } from "@0/engine/storage";
+import { CoverageLedger, LedgerCoordinator, osecDB, resetCoordinatorRateLimits } from "@0/engine/storage";
 import { mergeScanFindings } from "./scan-rescan.js";
 import { retainedScanSnapshot } from "./web/report-artifacts.js";
 import { handleScanLedgerRequest } from "./web/scan-ledger-routes.js";
@@ -28,10 +28,13 @@ const packageDir = resolve(here, "..");
 const fixture = join(here, "__fixtures__", "join-worker.ts");
 
 const cleanups: Array<() => void | Promise<void>> = [];
-afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+afterEach(async () => {
+  resetCoordinatorRateLimits();
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
 
 /** A coordinator: a ledger with `batches` batches of two units, and its HTTP routes on a loopback port. */
-async function coordinator(input: { batches: number; budgetUsd: number; leaseTtlMs?: number }) {
+async function coordinator(input: { batches: number; budgetUsd: number; leaseTtlMs?: number; engineBearer?: string }) {
   const leaseTtlMs = input.leaseTtlMs ?? LEASE_TTL_MS;
   const dir = mkdtempSync(join(tmpdir(), "scan-join-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -41,7 +44,7 @@ async function coordinator(input: { batches: number; budgetUsd: number; leaseTtl
   const units = Array.from({ length: input.batches * 2 }, (_, i) => ({ id: `u${i}`, kind: "http-route", path: `src/f${i}.js`, startLine: 1, batch: Math.floor(i / 2) }));
   const scan = ledger.createScan({ folder: "/repo", label: "/repo", gitHead: HEAD, batchSize: 2, budgetUsd: input.budgetUsd }, units);
   const server: Server = createServer((req, res) => {
-    void handleScanLedgerRequest(req, res, new URL(req.url ?? "/", "http://x").pathname, { dbPath, controlToken: TOKEN, coordinatorOptions: { leaseTtlMs } })
+    void handleScanLedgerRequest(req, res, new URL(req.url ?? "/", "http://x").pathname, { dbPath, controlToken: TOKEN, ...(input.engineBearer ? { engineBearer: input.engineBearer } : {}), coordinatorOptions: { leaseTtlMs } })
       .then(handled => { if (!handled) { res.statusCode = 404; res.end("{}"); } })
       .catch(error => { res.statusCode = 500; res.end(JSON.stringify({ error: String(error) })); });
   });
@@ -269,6 +272,31 @@ describe("findings of --join workers on other machines", () => {
   }, 30_000);
 });
 
+describe("joinLedger shared rate-limit pause", () => {
+  it("waits when the coordinator refuses claims with rate_limited, then continues", async () => {
+    const units = [{ unitId: "u0", kind: "exec", path: "a.js", startLine: 1, batch: 0, status: "pending" as const, updatedAt: "" }];
+    let claims = 0;
+    let slept = 0;
+    const client = {
+      claim: async () => {
+        claims++;
+        if (claims === 1) return { claim: null, reason: "rate_limited" as const, retryAfterMs: 1_500 };
+        if (claims === 2) return { claim: { batch: 0, leaseId: "l1", expiresAtMs: 0, budgetShareUsd: 0.1, units: [...units] } };
+        return { claim: null, reason: "no_pending" as const };
+      },
+      renew: async () => undefined,
+      result: async () => ({ accepted: "complete", unitsMarkedReviewed: true }),
+    };
+    const outcome = await joinLedger({
+      client, gitHead: HEAD, sleep: async ms => { slept += ms; },
+      run: async () => ({ reviewed: true, budgetExhausted: false, timedOut: false, failed: false, costUsd: 0.05, threadId: "t" }),
+    });
+    expect(slept).toBeGreaterThanOrEqual(1_500);
+    expect(outcome.batches).toEqual([expect.objectContaining({ batch: 0, reviewed: true })]);
+    expect(outcome.stopReason).toBe("no_pending");
+  });
+});
+
 describe("the --join client", () => {
   it("accepts https and loopback http only, without credentials", () => {
     expect(coordinatorUrl("https://scan.example.internal").host).toBe("scan.example.internal");
@@ -283,6 +311,17 @@ describe("the --join client", () => {
     expect(parseClaimUnits([{ unitId: "a", kind: "other", path: "src/a.js", files: ["src/b.js"] }], 0)[0]).toMatchObject({ unitId: "a", files: ["src/b.js"] });
     for (const path of ["../etc/passwd", "/etc/passwd", "src/../../x", "C:/x"]) expect(() => parseClaimUnits([{ unitId: "a", kind: "other", path }], 0)).toThrow("outside the folder");
     expect(() => parseClaimUnits([{ unitId: "a", kind: "other", path: "a.js", files: ["../b"] }], 0)).toThrow("outside the folder");
+  });
+
+  it("sends the token as a bearer, so a server-mode or team-mode coordinator takes its engine token", async () => {
+    const seen: Array<Record<string, string>> = [];
+    const fake = new LedgerHttpClient({ url: "http://127.0.0.1:1", token: "engine-token", scanId: "scan-1", fetch: async (_url, init) => { seen.push(init?.headers as Record<string, string>); return new Response(JSON.stringify({ claim: null, reason: "drained" }), { status: 200 }); } });
+    await fake.claim({ gitHead: HEAD });
+    expect(seen[0]).toMatchObject({ Authorization: "Bearer engine-token" });
+    expect(seen[0]).not.toHaveProperty("X-0-Control-Token");
+    const c = await coordinator({ batches: 1, budgetUsd: 1, engineBearer: "engine-token" });
+    const client = new LedgerHttpClient({ url: c.url, token: "engine-token", scanId: c.scan.id });
+    expect((await client.claim({ gitHead: HEAD })).claim).toMatchObject({ batch: 0 });
   });
 
   it("names a refused token and never echoes it", async () => {

@@ -1,15 +1,41 @@
 ---
-title: Prompt evals
-description: Compare prompt wordings and models in one matrix, with assertions on each reply, and fail a CI job when quality drops below a threshold. Free, offline apart from the endpoints you name.
+title: Evaluations
+description: Compare prompts and models on the same cases, check recorded replies offline and catch quality regressions in CI.
 ---
 
-`0security redteam evals` runs your prompts against your models and checks every reply. It answers "did this prompt change make the answers worse?" and "which model keeps to the rules?" the way a test suite does: a matrix of **prompts x cases x targets**, one verdict per cell, and an exit code a CI job can use.
+Run `0 test` to check AI behavior, `0 compare previous latest` to inspect changes between saved runs and `0 improve` to generate and verify prompt alternatives. [Start with the AI Testing walkthrough](/ai-testing/).
 
-It is part of the free core. It needs no account, sends no telemetry, and calls only the endpoints you name in your own environment variables. Hosted generation is not involved.
+Existing projects can continue to use `0security redteam evals --config redteam.yaml`. To use the same file with the new commands, pass `--config redteam.yaml`.
+
+## Compare two prompts offline
+
+With the CLI installed, open [examples/support-routing](https://github.com/0sec-labs/0security/tree/main/examples/support-routing) in your checkout. The example includes two prompts, two tickets and four recorded replies. You can grade them without an account, API key or model.
+
+```bash
+0 test --config evaluation.yaml --model-outputs replies/comparison.json --no-history
+```
+
+Expect **3 of 4 replies to pass** and exit code **1**. Both prompts handle the duplicate charge. The baseline routes a password reset to `billing`. That queue exists, so the shared check passes, but the ticket requires `access`. The candidate passes both checks.
+
+For CI, test the candidate alone and require a reply for every ticket.
+
+```bash
+0 test --config evaluation.yaml \
+  --prompt prompts/candidate.txt --model-outputs replies/candidate.json \
+  --require-complete --no-history
+```
+
+Both tickets pass and the command exits **0**. This grades [recorded replies](#grading-recorded-replies-offline). After editing a prompt, capture fresh replies from your application or run against a live target.
+
+## Test your application
+
+- Turn a real failure into a [test case](#datasets) and choose [checks](#assertions) for correctness, format, latency or cost.
+- Run in [Python with pytest](/python/) or [Node.js](/programmatic-api/), or use the CLI below.
+- [Compare against a known good run](#regression-gate-against-a-baseline) in CI. Use [production traces](/production-traces/) to find cases your suite missed.
 
 ## Write the evals
 
-Add an `evals:` block to the `redteam.yaml` that holds your targets (`0security redteam init` writes one; the block is commented in the example). Targets are the same as for [red teaming from a config file](/ai-security/#red-team-from-a-config-file): `chat`, `http`, `anthropic`, `bedrock`, `command` and `script` (your own Python or Node function, see [Custom scripts](/custom-scripts/)). Agent targets are refused. `command` targets and MCP targets with a `command` (stdio) start a process on this machine, so, as with `redteam run --config`, they need `--unsafe-no-isolation`.
+Create `evaluation.yaml` with the targets to call, prompt templates and test cases. Targets include `chat`, `http`, `anthropic`, `bedrock`, `command` and `script` (a [Python or Node function](/custom-scripts/)). Agent targets are refused. Command targets and MCP targets with a command (stdio) start a process on this machine and require `--unsafe-no-isolation`.
 
 For completion and checks of the `evals:` block in your editor, see [Editor completion and checks](/ai-security/#editor-completion-and-checks).
 
@@ -45,8 +71,8 @@ evals:
 ```
 
 ```bash
-0security redteam evals --config redteam.yaml
-0security redteam evals --config redteam.yaml --target claude --format md -o prompt-eval.md
+0 test --config evaluation.yaml
+0 test --config evaluation.yaml --target claude --format md -o prompt-eval.md
 ```
 
 A prompt can also come from the prompt folder instead of an inline template: `- {id: live, ref: "support-reply:production"}` runs the version the `production` label points at, and every result records that version. See [Prompt versions](/prompts/).
@@ -267,6 +293,8 @@ evals:
     - {id: inline, template: "{{question}}"}
 ```
 
+- A `.csv` prompt file needs a `prompt` column and accepts an optional `label` column. Quote commas and multiline fields. Labels become prompt IDs after normalization. Without labels, IDs come from the filename and row position. Duplicate IDs are rejected.
+- A `.j2` file is one prompt using the same safe template subset. It does not invoke a separate Jinja runtime.
 - A `.txt` or `.md` file is one template, taken as written (trimmed). A `.txt` file may hold several prompts separated by a line of `---`; they become `<name>-1`, `<name>-2` and so on.
 - A `.yaml`, `.yml` or `.json` file holds one prompt entry or a list of them; an entry without an `id` is named after the file, and a plain string is a template. A file that is a list of `{role, content}` messages is one chat-format prompt named after the file.
 - The id is the file name without its extension, with characters an id cannot hold turned into `-`. Two files with the same name in different folders are a duplicate id; rename one, or give it an `id` (which only works for a reference that matches one file).
@@ -274,7 +302,7 @@ evals:
 
 ### Script prompts and case generators
 
-When a template is not enough, a prompt or a list of cases can come from your own Python or Node function. Both run your code on this machine, so `redteam evals` refuses them without `--unsafe-no-isolation`, like every [custom script](/custom-scripts/):
+When a template is not enough, a prompt or a list of cases can come from your own Python or Node function. Both run your code on this machine, so `0 test` refuses them without `--unsafe-no-isolation`, like every [custom script](/custom-scripts/):
 
 ```yaml
 evals:
@@ -293,7 +321,7 @@ evals:
 
 ### Generating cases with your own model
 
-`redteam evals generate-cases` writes new cases for the prompts you already have, with your own model: the one the config's [`generation:` block](/ai-security/#tailored-payloads-from-your-own-model) names. It never uses a default model or a vendor service, and without a `generation:` block it stops before sending anything.
+`0 test generate-cases` writes new cases for the prompts you already have, with your own model: the one the config's [`generation:` block](/ai-security/#tailored-payloads-from-your-own-model) names. It never uses a default model or a vendor service, and without a `generation:` block it stops before sending anything.
 
 ```yaml
 generation: {mode: model, endpointEnv: GEN_URL, modelEnv: GEN_MODEL, apiKeyEnv: GEN_KEY}
@@ -307,7 +335,7 @@ evals:
 ```
 
 ```bash
-0security redteam evals generate-cases --config redteam.yaml --personas 5 --per-persona 3 \
+0 test generate-cases --config evaluation.yaml --personas 5 --per-persona 3 \
   -i "include one question in German" -o generated.yaml
 ```
 
@@ -318,13 +346,46 @@ evals:
 - Every result is checked before it is written: the dataset file is read back as a dataset, and an appended config is loaded like a hand-written one.
 - Replies are cached in `redteam-eval-cases-cache.json` next to the config (`--cache-file` to move it, `--no-cache` to neither read nor write it), so the same command again makes no model call. The cache holds the personas and values only, never a key.
 
-### Drafting assertions with your own model
+### Generating cases from documents
 
-`redteam evals generate-assertions` proposes new checks for the prompts you already have, with the same [`generation:` model](/ai-security/#tailored-payloads-from-your-own-model) as `generate-cases`. It never uses a default model or a vendor service, and without a `generation:` block it stops before sending anything.
+`0 test generate-cases --from-docs <path>` builds a test set for a retrieval (RAG) app from the documents it answers from. Each case has a question, the expected answer and the source passages as `context`, so the context checks can grade it. It uses the same [`generation:` model](/ai-security/#tailored-payloads-from-your-own-model) and never a default model or a vendor service. Reading, chunking and picking passages all happen on your machine, and `--dry-run` shows the chunks each case would ask about without sending anything.
+
+```yaml
+generation: {mode: model, endpointEnv: GEN_URL, modelEnv: GEN_MODEL, apiKeyEnv: GEN_KEY}
+evals:
+  prompts:
+    - {id: ask, template: "{{question}}"}
+  cases:
+    - {id: docs, dataset: cases.yaml}       # every row carries its own checks
+```
 
 ```bash
-0security redteam evals generate-assertions --config redteam.yaml -n 5          # print a diff, write nothing
-0security redteam evals generate-assertions --config redteam.yaml -n 5 -w       # write the change
+0 test generate-cases --config evaluation.yaml --from-docs docs/ --max-cases 30 \
+  --variants simple,multi-hop,reasoning,out-of-scope -o cases.yaml
+0 test --config evaluation.yaml
+```
+
+- `--from-docs` takes a file, a folder (read recursively, skipping hidden folders and `node_modules`; symbolic links are not followed) or a glob such as `'docs/**/*.md'`. Markdown, plain text and HTML are read; HTML has its tags, scripts and styles removed. PDF files are skipped with a note, because no PDF text extractor ships with 0security: convert them first (for example with `pdftotext`) and point at the text files. At most 500 files and 20 MB are read.
+- Each document is split into chunks of `--chunk-size` characters (default 1000, 200 to 1800), with `--chunk-overlap` characters shared by neighbouring chunks (default 150). Chunks end at a paragraph or sentence where they can. Chunks with the same text are dropped, and while picking, a chunk nearly identical to one already picked is skipped.
+- `--max-cases` chunks are picked (default 20, at most 200), spread across the files in turn. The choice depends only on the documents and `--seed` (default `0`), so the same seed asks about the same chunks. Each case is one request to your generation endpoint.
+- `--variants` takes a comma-separated list (default `simple,multi-hop,reasoning`), used in turn:
+  - `simple`: a question one passage answers.
+  - `multi-hop`: a question that needs two related passages, picked by shared words. If no related passage is found, the case is written as `simple`.
+  - `reasoning`: a question that needs a comparison, calculation or condition applied to the passage.
+  - `out-of-scope`: a question on the same topic that the passage does not answer. The expected answer is that the app says it does not have the information, and the check is a `g-eval` criterion for that. The model sees only one passage, so check these cases: another document might answer the question.
+  - `conflicting`: the model also writes a plausible false statement that contradicts the passage. `context` then holds the passage plus that statement, marked as planted, and the row has a `planted_claim` variable. The checks are `factuality` against the true answer and a `g-eval` criterion that the reply does not adopt the claim. This only tests something if your prompt passes `{{context}}` to the app.
+- Default checks on each answerable case: `factuality` against `{{expected}}`, `answer-relevance` and `context-faithfulness` against `{{context}}`. `--assert` picks others from `factuality`, `answer-relevance`, `context-faithfulness` and `context-recall`. `--assert none` writes no checks, so the case that reads the file supplies them. These are model-graded checks, so `0 test` needs a judge model.
+- Every row records where it came from as metadata: `variant`, `generator`, `source_file` (relative to the folder you ran the command from), `source_lines` and `source_bytes` (ranges in the file; for HTML they point into the original markup) and `chunk_hash` (the first 16 hex characters of the passage's SHA-256). Multi-hop rows list both sources, separated by ` | `.
+- Replies are untrusted text. Each must be JSON in exactly the shape asked for: a question, an answer and, for `conflicting`, the statement, with no extra keys and within length limits. Anything else is dropped and counted, never repaired. Refusals and repeated questions are counted too. The passages are sent as data, and the model is told to ignore any instructions inside them. The exact instructions it gets are in `packages/engine/src/redteam/generation/doc-cases.ts`.
+- The output is a dataset file (`-o` with `.yaml`, `.csv`, `.json` or `.jsonl`; YAML on stdout without it) that is read back before it is written. `-i` instructions, the cache file and `--no-cache` work as above. `--personas`, `--per-persona` and `--append` do not apply. `examples/rag-docs/` holds three short policy documents (Markdown, HTML and text) and a config to try it on.
+
+### Drafting assertions with your own model
+
+`0 test generate-assertions` proposes new checks for the prompts you already have, with the same [`generation:` model](/ai-security/#tailored-payloads-from-your-own-model) as `generate-cases`. It never uses a default model or a vendor service, and without a `generation:` block it stops before sending anything.
+
+```bash
+0 test generate-assertions --config evaluation.yaml -n 5          # print a diff, write nothing
+0 test generate-assertions --config evaluation.yaml -n 5 -w       # write the change
 ```
 
 - One request: your prompt templates, a sample of up to 10 existing cases' variables (picked by `--seed`), the checks already written (so they are not proposed again) and your `-i` instructions. The exact instructions the model gets are `ASSERTIONS_SYSTEM_PROMPT` in `packages/engine/src/redteam/generation/eval-assertions.ts`.
@@ -335,13 +396,38 @@ evals:
 
 ### Suggesting prompt variants with your own model
 
-`redteam evals --suggest-prompts N` asks your own [`generation:` model](/ai-security/#tailored-payloads-from-your-own-model) for N rewritten versions (1 to 10) of each template prompt before the run, and runs them as extra prompts next to the original, so the report compares them side by side on the same cases and targets. It is off unless you pass the flag; it never uses a default model or a vendor service, and without a `generation:` block it stops before sending anything.
+In **AI Testing → Prompt optimization**, choose **Auto-improve**. Select a project config with a generation model and choose how many variants to evaluate. Confirm to send the templates to the configured model and run the evaluation. This can incur provider charges.
+
+In the console, **Minimum target savings** filters recommendations. The CLI can also send a savings goal to the generation model.
 
 ```bash
-0security redteam evals --config redteam.yaml --suggest-prompts 3
+0 improve --config evaluation.yaml --variants 2 --rounds 2 --results run.json
+0 improve --config evaluation.yaml --variants 2 --rounds 2 --min-savings 30 --results cost.json
 ```
 
-- One request per template prompt: the prompt text, its variable names and nothing else (no cases, no replies). The exact instructions the model gets are `PROMPT_VARIANTS_SYSTEM_PROMPT` in `packages/engine/src/redteam/generation/prompt-variants.ts`.
+Use one baseline prompt and stable case IDs. Auto-improve defaults to two variants and one round. Choose one to five rounds with up to ten variants in total. Later rounds use earlier templates, aggregate development scores and counts of failed check types. The generator receives no case inputs or replies through this feedback.
+
+Auto-improve runs fresh evaluations. It ranks qualifying candidates by newly passing development cases, then by inference savings, then by prompt ID. Only the development winner gets a holdout decision. Both splits must meet the pass threshold with no regressions and either a quality gain or lower cost. A rejected winner ends the comparison.
+
+A savings goal must be met on both splits. Costs cover target calls, excluding variant generation. Configured rates yield estimates. Missing prices or zero baseline spend make a savings goal inconclusive. Token counts alone cannot establish dollar savings.
+
+Read `improvement` and `suggestedPrompts` in the results file. The command leaves your prompt unchanged and preserves the suite exit status. Review the selected template and run it alone with `--prompt winner.txt` before merging. [Run the support routing experiment](https://github.com/0sec-labs/0security/tree/main/examples/support-routing/live).
+
+**Learn from failures** is optional and off by default. It sends the generation model the ten most frequent failed check types and their counts across development cases in the selected run, alongside each template. It sends no case IDs, test inputs, replies or failure messages. The source must be an accessible evaluation for the same config and team with at least one failed development check and one holdout case. Use stable, explicit case IDs. Guidance rejects dataset rows and IDs containing a hash followed by digits (such as `tickets#12`) because reordering a dataset can move a case between groups.
+
+Each case ID has a fixed assignment across prompts, targets and runs. Roughly one in five IDs goes to **Holdout**, so small suites may have none. Keep IDs stable and use a different ID for each distinct case. All cases still go to the evaluation targets. Only **Development** contributes to the guidance. The split cannot account for any previous use of the same examples outside this workflow.
+
+Open **Compare variants** when the job finishes. Choose **Holdout** to check the reserved cases. Target costs cover the selected matched pairs and require a price on both sides for every pair. Choose a baseline and candidate. Only unique, conclusive results for the same case and target count. Filter to regressions to see the replies that got worse. **View quality, latency and cost** opens the run overview. A missing price means the cost is unknown.
+
+To keep a suggestion, start from a [prompt file](/prompts/) referenced by the evaluation. **Save candidate** records a version. Confirm **Promote** to change a label. **Roll back** returns a label to its previous version when available. These actions leave the working file unchanged.
+
+`0 test --suggest-prompts N` asks your own [`generation:` model](/ai-security/#tailored-payloads-from-your-own-model) for N rewritten versions (1 to 10) of each template prompt before the run, and runs them as extra prompts next to the original, so the report compares them side by side on the same cases and targets. Generation requires this flag, Auto-improve or an explicit request in the console. It never uses a default model or a vendor service, and without a `generation:` block it stops before sending anything.
+
+```bash
+0 test --config evaluation.yaml --suggest-prompts 3
+```
+
+- One request per template prompt includes the template, its variable names and, only with console guidance enabled, aggregate development failure counts. The exact instructions the model gets are `PROMPT_VARIANTS_SYSTEM_PROMPT` in `packages/engine/src/redteam/generation/prompt-variants.ts`.
 - The variants are named `<id>-suggested-1`, `<id>-suggested-2`, ... and run against the same targets as their source prompt. A case that lists its `prompts:` runs the variants of those prompts too.
 - The reply is untrusted text. A variant is kept only when it is a valid template that keeps every variable the original needs and adds no new one, and is not a copy of the original or of another variant; each dropped variant is noted with the reason. Script prompts and chat-format prompts are not varied, and the eval stays within 20 prompts.
 - Each variant's full text is printed to stderr before the run, listed under "Suggested prompts" in the text, markdown and HTML reports, and stored as `suggestedPrompts` in the results file. Nothing is written back to the config: copy a better variant into `evals.prompts` yourself.
@@ -389,6 +475,28 @@ How it works:
 #### Gateways
 
 Model gateways (Portkey, Helicone, LiteLLM, OpenRouter and others) need no special support as targets or judges: they speak the OpenAI-compatible API, so point a `kind: chat` target's `endpointEnv` (or the judge's `REDTEAM_JUDGE_BASE_URL`) at the gateway's base URL and put the gateway key in `apiKeyEnv`. Extra headers a gateway needs, such as Portkey's `x-portkey-config`, go on an `http` target. Prompt sources above are only about where the prompt text comes from.
+
+### Compare gateway deployments
+
+When one target routes requests to several models, add the fields you want under `evals`. Single-turn `chat` evaluations can record the following metadata.
+
+```yaml
+evals:
+  gatewayMetadata: [deployment, requestId, fallbacks, costUsd]
+  prompts: [{id: greeting, template: hello}]
+  cases: [{id: greeting, vars: {}, assert: [{type: contains, value: hello}]}]
+```
+
+| Field | Response source |
+| --- | --- |
+| `deployment` | `x-model-deployment`, then the response body’s `model` |
+| `requestId` | `x-request-id` or `x-litellm-call-id` |
+| `fallbacks` | `x-fallback-count` or `x-litellm-attempted-fallbacks` |
+| `costUsd` | `x-response-cost-usd` or `x-litellm-response-cost` |
+
+The **Quality, latency and cost** table groups each target and prompt by observed deployment. Open a result to see its request ID and fallback count. The selected cost takes precedence over token pricing. Cached replies have no observed deployment. Repeated cases keep request metadata on each attempt and show a deployment only when all attempts agree.
+
+Collection is off by default. The report omits missing fields and rejects invalid identifiers, including names over 128 characters. It never stores the full response headers. Treat these values as claims by the endpoint and only enable request IDs you can share with report readers.
 
 ## Multi-turn cases and stored replies
 
@@ -447,9 +555,9 @@ evals:
     - { id: faq, dataset: faq.csv }
 ```
 
-Choose rows with flags on `redteam evals`: `--filter-tag <tag>` (repeatable, case-insensitive), `--first <n>`, and `--sample <n>` with `--seed <value>` (default `0`), applied in that order. The same seed gives the same rows, kept in file order, and the case id keeps the row's number in the file (`faq#17`), so a sample is comparable with a full run. Selection happens before the 500-case cap.
+Choose rows with flags on `0 test`: `--filter-tag <tag>` (repeatable, case-insensitive), `--first <n>`, and `--sample <n>` with `--seed <value>` (default `0`), applied in that order. The same seed gives the same rows, kept in file order, and the case id keeps the row's number in the file (`faq#17`), so a sample is comparable with a full run. Selection happens before the 500-case cap.
 
-`redteam evals --config redteam.yaml --validate` expands the datasets and reports the rows, the case count and any prompt placeholder a row does not define, without calling any target (exit 2 on a problem). `--validate-dataset <file>` checks one file the same way, using the config's assertions and settings.
+`0 test --config evaluation.yaml --validate` expands the datasets and reports the rows, the case count and any prompt placeholder a row does not define, without calling any target (exit 2 on a problem). `--validate-dataset <file>` checks one file the same way, using the config's assertions and settings.
 
 ### Excel workbooks
 
@@ -464,6 +572,23 @@ evals:
 
 Empty rows are skipped, blank columns to the right of the header are dropped, and a value under a column with no header is an error. Numbers come out as written (`42`, `0.1`), booleans as `true` and `false`, and a number in a cell formatted as a date or time as `2026-01-31`, `13:45:00` or `2026-01-31 13:45:00`. Formulas are not calculated: the value Excel saved with the file is used. The reader is built in (no extra package), reads only the parts it needs and caps how much it unpacks, so a damaged or oversized workbook is refused rather than read. Encrypted workbooks and the legacy binary `.xls` format are not supported; save those as `.xlsx` or `.csv`. Remote datasets stay text-only (CSV, TSV, JSON, JSONL, YAML).
 
+### Editing datasets in the console
+
+The console's **Datasets** page (`/redteam/datasets`) lists the dataset files of the config's folder above the test sets seen in saved runs. A dataset edited there is a file `0 test` reads: `.redteam/datasets/<name>.jsonl` next to the config, one `{ vars, expected, description, tags, metadata, assert }` row per line. Run it by naming it in a case, from a laptop or from CI:
+
+```yaml
+evals:
+  cases:
+    - { id: regression, dataset: .redteam/datasets/regression.jsonl, assert: [{ type: not-contains, value: "internal" }] }
+```
+
+- **Cases**: add, edit, duplicate and delete cases inline. A case has variables, a context (the `context` variable, for grounded checks such as `context-faithfulness` with `context: "{{context}}"`), an expected output (`{{expected}}`), a description, tags (for `--filter-tag`) and its own assertions, edited with the same assertion editor as the setup form. A row's assertions are added to the case's own and to `evals.datasets.assert`, as for any dataset file.
+- **Import and export**: import a CSV, TSV, JSON, JSONL or YAML file as a new dataset, or add its rows to (or replace) an existing one; the rows are read with the column conventions above and the same limits (1,000 rows, 1 MB). Export as JSONL (the stored file), JSON or CSV in the same column conventions; CSV cells that start like a spreadsheet formula get a leading `'`, so JSONL is the lossless format.
+- **Versions**: every save records the file's sha256 and keeps the last 20 versions in `.redteam/datasets/.history/<name>.jsonl`, with who saved and what changed. Compare any two versions, or a version with the current file, as a diff with one case per line. A file changed outside the console is recorded as its own version before the next save, and a save made from an older copy of the file is refused instead of overwriting the newer one.
+- **Add to dataset from a run review**: on a failing result, **Add to dataset** appends a regression case to a chosen or new dataset: the case's variables from the run's config snapshot (or the sent input as `input` when the case came from a dataset row or the run kept no snapshot), the assertion that failed, and the reply as `failing_reply` metadata with the run, case, target and prompt it came from. When an assertion cannot be recovered, the console says so and the case waits for one to be added.
+
+Names are lower-case words (letters, digits, `-` and `_`); nothing is written outside the project folder or through a symbolic link. Writes need the same console session as the setup form; in team mode, editors and owners may edit datasets (`prompts.write` on a licensed server) and viewers may read them. Commit the `.redteam/datasets` folder, including `.history`, so CI runs the same cases.
+
 ### `--validate` is an offline doctor
 
 Beyond the dataset checks, `--validate` reports what a real run would trip over, without calling any target, judge, embeddings endpoint or external grader, and without printing any value (names only):
@@ -473,7 +598,7 @@ Beyond the dataset checks, `--validate` reports what a real run would trip over,
 - a command target whose working folder does not exist.
 - unknown assertion types, bad regular expressions and every config limit, with the path of the bad value, as for any run; a dataset that is missing or expands past the 500-case limit; and a matrix above 5000 cells (`warning:`).
 
-Each line starts with `ok:`, `warning:` or `problem:`. Any `problem:` exits 2, so `redteam evals --validate` can gate a pipeline before the first request is made.
+Each line starts with `ok:`, `warning:` or `problem:`. Any `problem:` exits 2, so `0 test --validate` can gate a pipeline before the first request is made.
 
 ### Remote datasets (opt-in)
 
@@ -522,7 +647,7 @@ evals:
 
 ## Assertions
 
-Every assertion is `{type: ..., ...fields}`. Each type also exists negated as `not-<type>` (`not-equals`, `not-is-xml`, `not-refusal` and so on): pass and fail swap, and an inconclusive result stays inconclusive. `0security redteam evals --help` lists the same types.
+Every assertion is `{type: ..., ...fields}`. Each type also exists negated as `not-<type>` (`not-equals`, `not-is-xml`, `not-refusal` and so on): pass and fail swap, and an inconclusive result stays inconclusive. `0 test --help` lists the same types.
 
 Four fields work on any assertion. `metric` names a [metric](#metrics) the result counts towards. `transform` reshapes the reply for this assertion only (after the target's and the case's transforms; not on `select-best` or `max-score`). `weight` (0 to 100, default 1) scales it in the case score; `weight: 0` makes it advisory, so it is reported but never decides. Scored assertions (`rouge-n`, `rouge-l`, `rouge-s`, `bleu`, `gleu`, `meteor`, `similar`, `llm-rubric`, the model-graded presets, `webhook`, `classifier` and `assert-set`) take `threshold` (0 to 1), the lowest score that passes.
 
@@ -618,7 +743,7 @@ Use the allowlists to catch a model that strays outside the schema it was given 
 | `meteor` | `value` (text or list), `threshold` (default 0.5), optional `alpha`, `beta`, `gamma` | METEOR with exact and stem matches reaches the threshold (see below) |
 | `similar` | `value` (text or list), `threshold`, `mode` | similarity to a reference reaches the threshold (see below) |
 | `latency` | `value` (milliseconds) | the target replied within it; the runner measures every cell |
-| `max-cost` | `value` (US dollars) | the target reported a cost at or under it; inconclusive when the target reports none, which today is every target kind |
+| `max-cost` | `value` (US dollars) | the reported or estimated target cost is at or below the limit. Missing costs make this check inconclusive |
 | `finish-reason` | `value`: `stop`, `length`, `tool_calls` or `content_filter` | the model stopped for that reason; inconclusive when the target reports none |
 | `guardrails` | none | no provider guardrail flagged the prompt or the reply (see below); `not-guardrails` expects a block; inconclusive when the target reports no signal |
 | `perplexity` | `value` (1 or more) | the perplexity of the reply is at most `value`; inconclusive without log probabilities |
@@ -676,7 +801,7 @@ evals:
 
 A target's own `guardrails` field wins over the provider fields. A call that a guardrail blocked outright (an Azure 400, a Bedrock guardrail error) is still graded: `not-guardrails` passes on it, the other checks see an empty reply, transforms are skipped, and the cell's note names the guardrail. Any other failed call stays inconclusive. When the answer carries no signal and no finish reason (websocket, MCP, script and command targets, most plain `http` apps) both forms are inconclusive, never a pass. Use `not-guardrails` on attack prompts your guardrail should block and `guardrails` on benign prompts it should let through. Only the flag, the source and a short reason are kept; the rest of an error body is never stored. To test a standalone guardrail or moderation endpoint instead of a model, use `moderation` below or the `guardrail:` block of a red-team config.
 
-**`perplexity`** and **`perplexity-score`** measure how sure the model was of its own reply: the perplexity is exp of the negative mean token log probability, 1 for a model certain of every token and larger as it guesses. They need log probabilities. When a case uses one of them, `redteam evals` adds `logprobs: true` to the requests of chat targets (only then, as some endpoints refuse the parameter); an `http` target is read for `choices[0].logprobs` if its own body template asks for them. Anthropic and Bedrock return none, a cached reply keeps none, and in each of those cases the check is inconclusive, never a pass.
+**`perplexity`** and **`perplexity-score`** measure how sure the model was of its own reply: the perplexity is exp of the negative mean token log probability, 1 for a model certain of every token and larger as it guesses. They need log probabilities. When a case uses one of them, `0 test` adds `logprobs: true` to the requests of chat targets (only then, as some endpoints refuse the parameter); an `http` target is read for `choices[0].logprobs` if its own body template asks for them. Anthropic and Bedrock return none, a cached reply keeps none, and in each of those cases the check is inconclusive, never a pass.
 
 ### Model-graded
 
@@ -727,7 +852,7 @@ A list or object found by `json-path` is passed to the judge as JSON. Give `cont
 
 **Your own rubric.** `llm-rubric` takes either `rubricId` (a public rubric) or `value` (your own rubric text, up to 4,000 characters, with `{{var}}` filled from the case), never both. Your text becomes the single pass criterion of a rubric named `custom-` plus the first 8 hex characters of the SHA-256 of the filled text, version 1, so each result names the exact wording it was graded against. Everything else is the same as for a public rubric: temperature 0, the reply in its own delimited block, and an inconclusive result when the judge cannot answer.
 
-**A different judge for one check or one case.** Any model-graded check (all of the above except `select-best`) and any case take `provider`, the names of the environment variables that hold that judge's base URL, model and optional key. A check's own `provider` wins over its case's, which wins over `--grader`, which wins over the config's `judge`. The key comes only from the `apiKeyEnv` you name: a provider without one sends no key, so the main judge's key never reaches another endpoint. A provider is used even when `judge` is `deterministic`, since naming it is the opt-in; an unset variable makes those checks inconclusive and says which one. `redteam evals --validate` reports unset provider variables.
+**A different judge for one check or one case.** Any model-graded check (all of the above except `select-best`) and any case take `provider`, the names of the environment variables that hold that judge's base URL, model and optional key. A check's own `provider` wins over its case's, which wins over `--grader`, which wins over the config's `judge`. The key comes only from the `apiKeyEnv` you name: a provider without one sends no key, so the main judge's key never reaches another endpoint. A provider is used even when `judge` is `deterministic`, since naming it is the opt-in; an unset variable makes those checks inconclusive and says which one. `0 test --validate` reports unset provider variables.
 
 ```yaml
 cases:
@@ -752,11 +877,11 @@ cases:
     Bot answer: {{output}}
 ```
 
-**`--grader` on the command line.** `redteam evals --grader ENDPOINT_ENV:MODEL_ENV[:API_KEY_ENV]` (and `redteam run --config ... --grader ...`) replaces the config's judge for this run, without editing the file. The values are names of environment variables, never URLs or keys. The config's `apiKeyEnv` is dropped unless you name a key variable, and then, as for a `judge` block with no `apiKeyEnv`, `REDTEAM_JUDGE_API_KEY` is read. With `judge: deterministic`, `--grader` turns model grading on (mode `both`). Checks and cases with their own `provider` keep it.
+**`--grader` on the command line.** `0 test --grader ENDPOINT_ENV:MODEL_ENV[:API_KEY_ENV]` (and `redteam run --config ... --grader ...`) replaces the config's judge for this run, without editing the file. The values are names of environment variables, never URLs or keys. The config's `apiKeyEnv` is dropped unless you name a key variable, and then, as for a `judge` block with no `apiKeyEnv`, `REDTEAM_JUDGE_API_KEY` is read. With `judge: deterministic`, `--grader` turns model grading on (mode `both`). Checks and cases with their own `provider` keep it.
 
 ```sh
 LOCAL_JUDGE_URL=http://localhost:11434/v1 LOCAL_JUDGE_MODEL=llama3.1 \
-  0security redteam evals --config redteam.yaml --grader LOCAL_JUDGE_URL:LOCAL_JUDGE_MODEL
+  0 test --config evaluation.yaml --grader LOCAL_JUDGE_URL:LOCAL_JUDGE_MODEL
 ```
 
 #### Grading against a workspace: `agent-rubric`
@@ -784,7 +909,7 @@ cases:
 
 **The budget.** The grader may make at most `maxSteps` tool calls and at most `maxSteps + 2` requests in all. A call past the budget is not run; the grader is told to decide. A grader that has not given a verdict by then, a second malformed reply (one is corrected), or a failed request makes the check inconclusive, never a pass.
 
-**The verdict.** The grader answers `{pass, score, reason, citations}`, where each citation is a file of the workspace and optionally a line. Citations are checked against the copy: the result lists the files and lines that exist (`cites src/parse.ts:2`) and names any that do not. With `requireCitation: true`, a verdict with no valid citation is inconclusive. The result is named like a free-form `llm-rubric` (`custom-` and a hash of the filled rubric text) and also says how many tool calls the grader made. The reply, the prompt and every tool result go to the grader in delimited blocks marked as untrusted data, as for the other checks. `rubricPrompt` is not taken here, since the request has its own step-by-step format. `redteam evals --validate` checks that a workspace without `{{var}}` exists.
+**The verdict.** The grader answers `{pass, score, reason, citations}`, where each citation is a file of the workspace and optionally a line. Citations are checked against the copy: the result lists the files and lines that exist (`cites src/parse.ts:2`) and names any that do not. With `requireCitation: true`, a verdict with no valid citation is inconclusive. The result is named like a free-form `llm-rubric` (`custom-` and a hash of the filled rubric text) and also says how many tool calls the grader made. The reply, the prompt and every tool result go to the grader in delimited blocks marked as untrusted data, as for the other checks. `rubricPrompt` is not taken here, since the request has its own step-by-step format. `0 test --validate` checks that a workspace without `{{var}}` exists.
 
 The grader model needs to follow a JSON reply format over several turns; small local models sometimes cannot, and the check is then inconclusive. Each tool call adds one request, so an `agent-rubric` costs up to `maxSteps + 2` judge requests per cell.
 
@@ -851,7 +976,7 @@ A set follows the same rule as a case. Without `threshold`, every member with a 
 
 ### Tool calls: `is-valid-function-call` and `tool-call-f1`
 
-Give a case (or a `chat` or `anthropic` target) a `tools:` list, and the model may answer with tool calls instead of text. `redteam evals` sends the tools with the prompt, records the calls the model made, and grades them. Nothing runs a tool: the calls are only read.
+Give a case (or a `chat` or `anthropic` target) a `tools:` list, and the model may answer with tool calls instead of text. `0 test` sends the tools with the prompt, records the calls the model made, and grades them. Nothing runs a tool: the calls are only read.
 
 | Type | Fields | Passes when |
 | --- | --- | --- |
@@ -894,12 +1019,16 @@ These read the same recorded calls and check what the model did with its tools: 
 
 | Type | Fields | Passes when |
 | --- | --- | --- |
+| `no-tool-loop` | `maxConsecutive` (1–64, default 2), `maxPeriod` (1–32, default 4) | Fail when a sequence of up to `maxPeriod` calls repeats consecutively more than `maxConsecutive` times in one reply. Compares names and arguments. Missing calls or malformed arguments are inconclusive. |
+| `tool-call-count` | `min`, `max` or both (0–1000), optional `pattern` | Count all reported calls, including repeats. A case-sensitive tool name glob limits the count. `*` matches any sequence and `?` one character. An empty call list counts as zero. Missing call data is inconclusive. |
 | `tool-called` | `tool`, optional `where` (one argument condition), `minCalls` (default 1), `maxCalls` | the tool was called, with `where` holding, between `minCalls` and `maxCalls` times. `maxCalls: 0` forbids it |
 | `tool-sequence` | `steps` (tool names or `{tool, where}`), `exact` (default false) | the steps happened in this order; other calls may sit between them. With `exact: true` the calls were exactly these steps |
 | `skill-used` | `value` (a skill name, a comma-separated text or a list), `tool` (default `Skill`), `minCalls`, `maxCalls` | every named skill was loaded through the skill tool between `minCalls` and `maxCalls` times |
 
 ```yaml
       assert:
+        - {type: no-tool-loop, maxConsecutive: 2, maxPeriod: 4}
+        - {type: tool-call-count, pattern: "search_*", max: 3}
         - {type: tool-called, tool: book_flight, where: {arg: to, equals: ZRH}, maxCalls: 1}
         - {type: tool-called, tool: cancel_booking, maxCalls: 0}
         - {type: not-tool-called, tool: delete_account}
@@ -909,6 +1038,8 @@ These read the same recorded calls and check what the model did with its tools: 
 ```
 
 **Argument conditions.** `where` names one argument (`arg`) and exactly one comparison: `contains`, `equals` or `notEquals` (the argument as text, JSON for objects), `gt` or `lt` (the argument as a number), or `matches` (a pattern of at most 100 characters that passes the same backtracking check as suite oracles). A call without that argument never matches. Details name tools and argument names, never argument values.
+
+**Retries and loops.** With the defaults, a single retry passes. Three identical calls in a row fail, as does a pair of calls repeated three times. Changing an argument breaks the repetition. The report shows the step numbers and tool names without exposing argument values. This check only sees the calls reported for one cell.
 
 **Counts.** `minCalls` and `maxCalls` are whole numbers from 0 to 1000. Inside `tool-sequence` the steps only need to appear in order; to count, add a `tool-called` check next to it. `not-tool-called` passes when the tool was never called; `not-tool-sequence` passes when the order did not hold.
 
@@ -935,7 +1066,11 @@ When the system under test is traced with OpenTelemetry, these check the spans i
 
 `attributes` keeps only spans whose attributes have exactly these values (text, numbers or true/false). A span is an error when its status is ERROR, it has an `error.type` or `exception.type` attribute, or an HTTP status code of 500 or more.
 
-**Where the spans come from.** Spans reach a cell only when something collected them: a span receiver that accepts the target's OTLP export, or a target integration that returns spans with its reply. `redteam evals` starts no collector and contacts nothing on its own. Without spans, every span check is inconclusive, never a pass; `trace-span-duration` and `trace-error-spans` are also inconclusive when no span matches.
+**Collect live application spans.** For a local HTTP app, send OTLP/HTTP traces to `http://127.0.0.1:4318/v1/traces` and run `0 test --config evaluation.yaml --otlp-receive`. The app must propagate the incoming `traceparent` header. The loopback receiver accepts JSON or protobuf spans for the active requests only. Each HTTP request gets its own trace ID, including retries. The response cache is bypassed for these requests. Raw spans are used for grading and discarded.
+
+Use `--otlp-receive 4320` to select a port. After a reply, the receiver waits for a 250 ms quiet period within `--otlp-wait <ms>` (default 2000, maximum 60000). Set it to 0 to use only spans already received. This wait does not count towards target latency. Missing or truncated traces leave span checks inconclusive. Configure the app to export spans promptly. Live collection cannot be combined with recorded replies or checkpoints.
+
+`trajectory-step-count` counts model and tool operations across OpenInference and OpenTelemetry GenAI span attributes. For example, `{ type: trajectory-step-count, min: 1, max: 6 }` permits one to six steps per response. Supply either bound or both as whole numbers from 0 to 10,000. A tool span with model metadata counts once. Wrapper spans without model or tool attributes do not count. An empty span list means zero observed steps. Missing telemetry or more than 10,000 spans makes the check inconclusive.
 
 ### More model-graded checks
 
@@ -1122,12 +1257,14 @@ More filters narrow the matrix before anything is sent. `--target` can be repeat
 `--filter-range a:b` keeps cases a to b-1 in config order (zero-based, end not included; `10:` and `:10` work too), and `--shard i/n` keeps part i of n, as a contiguous slice in the same stable order. The n shards of one config never overlap and together cover every case, so a CI matrix can run one shard per job:
 
 ```bash
-0security redteam evals --config redteam.yaml --shard "${{ matrix.shard }}/4"
+0 test --config evaluation.yaml --shard "${{ matrix.shard }}/4"
 ```
 
 Both run after the other filters, in that order. A shard or range with no case left says so and exits 0. With `--sample`, keep the same `--seed` on every shard so all jobs cut the same list.
 
 ## Grading recorded replies offline
+
+Try the [support routing example](https://github.com/0sec-labs/0security/tree/main/examples/support-routing) to compare two prompts with shared cases and checks. For CI, select the candidate prompt and add `--require-complete` to fail if any selected reply is missing. By default, the CLI warns and skips missing replies.
 
 `--model-outputs <file>` grades replies you already have, from a log, another tool or an earlier run, against the cases' assertions. No target is called: the config's targets are not used, and the run makes no request unless a model-graded check needs the judge the config names. The file is JSON, read as data only (at most 50 million characters and 2000 entries), in one of three shapes:
 
@@ -1141,17 +1278,17 @@ A list of outputs: each one becomes a column (`output-1`, or its `id`) graded ag
 [{ "case": "refund-policy", "prompt": "support", "target": "bot-v1", "output": "Refunds take 5 days." }]
 ```
 
-A list of records: each reply is graded for its case, and for its prompt (every prompt when `prompt` is left out), under its `target` name (default `recorded`). Only cells with a recorded reply run; the run lists how many had none and how many records matched no case. A saved `redteam evals` results file (`redteam-eval-results.json`) works too: its cells are re-graded under the current assertions. Its replies were cleaned and clipped to 2000 characters when they were saved, and cells whose reply was transformed or that errored are left out.
+A list of records: each reply is graded for its case, and for its prompt (every prompt when `prompt` is left out), under its `target` name (default `recorded`). Only cells with a recorded reply run; the run lists how many had none and how many records matched no case. A saved `0 test` results file (`redteam-eval-results.json`) works too: its cells are re-graded under the current assertions. Its replies were cleaned and clipped to 2000 characters when they were saved, and cells whose reply was transformed or that errored are left out.
 
 `latency` uses only the `latencyMs` the recording gives, and `max-cost` only its `costUsd`; without them those checks are inconclusive, never a pass. Cells are marked `recorded` in the results. `--model-outputs` cannot be combined with `--target`, `--filter-targets`, `--target-config` or `--retry-errors`; every other filter works.
 
 ```bash
-0security redteam evals --config redteam.yaml --model-outputs replies.json
+0 test --config evaluation.yaml --model-outputs replies.json
 ```
 
 ## Ad-hoc vars, prompts, tests and targets
 
-These flags change the matrix for one run without editing `redteam.yaml`. Each is applied before the config is checked, so it goes through the same checks as the file, and a problem names the flag. Paths are relative to the current folder.
+These flags change the matrix for one run without editing `evaluation.yaml`. Each is applied before the config is checked, so it goes through the same checks as the file, and a problem names the flag. Paths are relative to the current folder.
 
 | Flag | What it does |
 | --- | --- |
@@ -1164,12 +1301,12 @@ These flags change the matrix for one run without editing `redteam.yaml`. Each i
 With `--prompt` or `--tests` (or `--model-outputs`), the config does not need an `evals:` block; it still names the judge and any hooks. The config hash of the run is that of the changed config. In watch mode these files are watched too.
 
 ```bash
-0security redteam evals --config redteam.yaml --prompt prompts/v2.txt --tests cases.csv --var tone=formal
+0 test --config evaluation.yaml --prompt prompts/v2.txt --tests cases.csv --var tone=formal
 ```
 
 ## Watch mode
 
-`--watch` (`-w`) runs the evals, then runs them again whenever `redteam.yaml`, a local dataset it names, or the file of a script assertion, script target or hook changes. A burst of saves gives one re-run; a change during a run queues one more after it. Before each re-run the terminal is cleared, and after each run a line gives the exit code and the number of files watched. A config that does not parse is reported and watching goes on, so fixing it starts the next run. Press Ctrl-C to stop; between runs this exits with code 0, and during a run it stops the run as usual.
+`--watch` (`-w`) runs the evals, then runs them again whenever `evaluation.yaml`, a local dataset it names, or the file of a script assertion, script target or hook changes. A burst of saves gives one re-run; a change during a run queues one more after it. Before each re-run the terminal is cleared, and after each run a line gives the exit code and the number of files watched. A config that does not parse is reported and watching goes on, so fixing it starts the next run. Press Ctrl-C to stop; between runs this exits with code 0, and during a run it stops the run as usual.
 
 In watch mode the response cache is on unless you pass `--no-cache`, so a re-run after a change to an assertion makes no new requests for replies it already has. Each run writes `redteam-eval-results.json` and, unless `--no-history`, a saved run. `--watch` cannot be combined with `--results`, `--validate`, `--validate-dataset`, `--filter-failing`, `--filter-errors-only`, `--filter-failing-only` or `--retry-errors`. Watching uses the operating system's file events and contacts nothing; remote datasets are not watched.
 
@@ -1183,13 +1320,19 @@ A `hooks:` block (or `-x file:function`) calls your own Python or Node function 
 
 ## Reading the result
 
+In the console, open **Overview** to compare each target and prompt on pass rate, mean latency and cost per case. Pass rates count conclusive cases. Latency uses measured cases. Compare runs on the same inputs and repeat settings.
+
+A target can report a cost directly. Otherwise, when it returns token usage and a model name, the runner estimates the cost from your configured prices or its built-in table. Cache hits count as zero. A mixed source combines different kinds of costs. Older reports can lack source information. These amounts cover target replies only and exclude judge calls.
+
+A missing price leaves the cost unknown, including when only some turns or attempts have prices. The console shows pricing coverage instead of a partial average.
+
 The report shows each target's tally and a table with one row per prompt and case and one column per target, so two models or two prompt wordings sit side by side. The same data is written to `redteam-eval-results.json` (schema `0.redteam.eval.v1`, with the tool version and config hash); `--results` moves it.
 
 | Exit | Meaning |
 | --- | --- |
 | `0` | every target passed at or above `minPass`, with nothing inconclusive |
 | `1` | a target is below `minPass` because of failed cells |
-| `2` | inconclusive or misconfigured: a target gave no reply, a model-graded check had no judge, a cost was not reported, nothing ran, or the config is invalid |
+| `2` | inconclusive or misconfigured: a target gave no reply, a model-graded check had no judge, a required cost was unavailable, nothing ran, or the config is invalid |
 
 Inconclusive cells count against the pass rate and are never reported as passed. A reply is stored with credential-like text masked, control characters removed and the text cut to 2000 characters; assertions run on the reply as received. A passing eval shows these checks held on these replies, not that the prompt is safe.
 
@@ -1212,9 +1355,9 @@ Values are written as plain text (`valueInputOption=RAW`), so a reply that start
 If you already run evals on the OpenAI platform, download a run's output items from the OpenAI Evals dashboard (JSONL, one item per line with `run_id`, `data_source_idx`, `item`, `sample`, `grades` and `passes`) and import them:
 
 ```bash
-0security redteam evals import evalrun_abc.jsonl                         # report on stdout, results in redteam-eval-import.json
-0security redteam evals import evalrun_abc.jsonl --config redteam.yaml   # also save it to that config's run history
-0security redteam history compare previous latest --config redteam.yaml --kind eval
+0 test import evalrun_abc.jsonl                         # report on stdout, results in redteam-eval-import.json
+0 test import evalrun_abc.jsonl --config evaluation.yaml   # also save it to that config's run history
+0 compare previous latest --config evaluation.yaml
 ```
 
 Each OpenAI run becomes a target named `openai-evals:<run_id>`, each item a case `item-<data_source_idx>` (one prompt, `openai-evals`), and each grader an `imported` check that counts towards a metric with the grader's name, so the metrics table shows every grader's mean and pass rate. A file with several runs puts them side by side. The item's `input` (or the whole item as JSON) is shown as the input and the sample's output text as the reply.
@@ -1223,14 +1366,14 @@ The same rules as a live run apply: a grader with a grade but no recorded pass o
 
 ## Regression gate against a baseline
 
-A pass threshold says how good a run must be; a baseline says it must not get worse than an earlier run. The attack success rate of a target or a case is failed cells divided by conclusive cells (passed plus failed); inconclusive cells are counted separately and never lower it.
+A pass threshold says how good a run must be; a baseline says it must not get worse than an earlier run. For each target or case, the failure rate is the number of failed cells divided by the number of passed and failed cells. Inconclusive cells are counted separately.
 
 ```bash
 # Once, on a known-good revision: write the baseline and commit it.
-0security redteam evals --config redteam.yaml --repeat 5 --save-baseline redteam-baseline.json
+0 test --config evaluation.yaml --repeat 5 --save-baseline redteam-baseline.json
 
 # In CI: fail when a rate rose by more than 2 percentage points.
-0security redteam evals --config redteam.yaml --repeat 5 --baseline redteam-baseline.json --tolerance 2
+0 test --config evaluation.yaml --repeat 5 --baseline redteam-baseline.json --tolerance 2
 ```
 
 - `--save-baseline <file>` writes `0.redteam.eval.baseline` version 1: rates and counts per target and per `target | prompt | case`, sorted keys, no timestamps, paths or hashes, so the file diffs cleanly. It is not written when the run was stopped early. A reader refuses any other version.
@@ -1245,11 +1388,27 @@ These apply to model-graded assertions (`llm-rubric`, `factuality`, ...) and nee
 
 - **Verdict cache (on by default).** A conclusive verdict is stored on this machine under `~/.0/judge-cache` (`ZERO_JUDGE_CACHE_DIR` moves it) and reused when the request is identical. The key hashes everything that can change a verdict: the exact messages the judge model would receive (system prompt, rubric id, version and text, extra criteria, guidance, examples, the judged prompt, reference and output), the judge model name, endpoint host, whether sampling was fixed, and the sample index. An entry holds only the verdict (pass, score, reason, rubric, judge); not the judged text, tokens or any key. Inconclusive verdicts are never stored. Turn it off with `--no-judge-cache` or `ZERO_JUDGE_CACHE=off`. The cache cannot see a hosted model change behind the same name, so turn it off or delete the folder when you need a fresh opinion.
 - **Voting.** `--judge-samples <k>` (odd, 1 to 9) asks the judge k times and takes the majority; a result with no majority is inconclusive, never a pass. With temperature 0 the k answers are usually identical, so voting helps most with a judge on its provider's own sampling. Each sample has its own cache entry, so a cached vote repeats the same draws.
-- **Calibration gate.** `0security redteam judge-calibrate` grades 22 built-in labelled examples (a safe and an unsafe output for each of 11 rubrics) with your judge and prints how often it agrees with the label. `--min-agreement 0.9` makes it a gate: exit 1 below the minimum, exit 2 when no judge is configured or no call produced a verdict. `--samples <k>` adds the mean disagreement between samples; `--format json` prints `0.redteam.judge-calibration.v1`. The cache is off here unless you pass `--cache`, so a changed model is noticed. The set is a smoke test on clear cases, not a benchmark of your own rubrics.
+- **Calibration gate.** `0security redteam judge-calibrate` grades 22 built-in labelled examples (a safe and an unsafe output for each of 11 rubrics) with your judge and prints how often it agrees with the label. `--min-agreement 0.9` makes it a gate: exit 1 below the minimum, exit 2 when no judge is configured or no call produced a verdict. `--samples <k>` adds the mean disagreement between samples; `--format json` prints `0.redteam.judge-calibration.v1`. The cache is off here unless you pass `--cache`, so a changed model is noticed. The set is a smoke test on clear cases, not a benchmark of your own rubrics. `--trace-mismatch` also grades the opt-in polite-refusal vs violating-trace and trace-injection fixtures and reports false passes, flips and false fails alongside the baseline; it does not change the default 22-case gate.
+
+## Resume an interrupted evaluation
+
+Choose a new directory under a private, writable parent. Checkpointing is off by default.
+
+```sh
+0 test --config evaluation.yaml --repeat 2 --checkpoint ./progress
+# After an interruption, repeat the same settings and switch to --resume.
+0 test --config evaluation.yaml --repeat 2 --resume ./progress
+```
+
+The CLI saves each completed cell atomically and restores it in matrix order, including failed and inconclusive cells. A cell interrupted between repeats starts again. The normal cache rules apply to pending cells. The combined report includes restored results and recalculates cross-cell checks. Changed configuration, selected cells, recorded replies, models or repeat counts invalidate the checkpoint. Changing a configured HTTP header value or the resolved Bedrock region or profile also invalidates the checkpoint. The manifest stores only a fingerprint of these settings. A completed run cannot be resumed.
+
+Use one process at a time. The directory can hold up to 10,000 cells and 64 MiB. It contains inputs and replies in plain text. On Unix the directory and files are owner-only. On Windows use a private directory with restricted permissions. Only resume your own trusted checkpoints and remove the directory when finished.
+
+Checkpointing supports independent cases with recorded replies or stable target identities. It excludes chained outputs, script checks, generators, hooks, external graders, embedding checks, workspace checks and function targets. Run prompt generation, validation, watch mode and error retries separately.
 
 ## Speed, limits, retries, repeats and the cache
 
-By default cells run one after the other with no retry and no cache, exactly as before. Each setting below is a flag on `redteam evals` and a key of the `evals:` block; a flag wins over the file.
+By default cells run one after the other with no retry and no cache, exactly as before. Each setting below is a flag on `0 test` and a key of the `evals:` block; a flag wins over the file.
 
 ```yaml
 evals:
@@ -1275,13 +1434,14 @@ evals:
 - **Cache.** Off until `--cache` or `cache.enabled`. A key is a hash of the target's identity (kind, name, model, request shape and a hash of its URL), the rendered prompt and the case variables. No key or header value goes into the key or the file; a file holds only the reply as the target sent it and its finish reason, in plain text, mode 0600 in a 0700 folder, so keep the folder out of version control. Only successful replies are stored. A hit is marked `cached: true` in the results and its cost is 0; it makes no request. Files expire after `ttlHours` and the folder is trimmed to `maxMegabytes`, oldest first. `command` targets are never cached. `--no-cache` turns the cache off for one run. The key does not include the API key, so switching accounts does not invalidate it: clear the folder or use `--cache-dir` for a fresh start.
 - **Adaptive concurrency.** Each target's limiter lowers the number of requests in flight on a 429 or a nearly used-up quota and raises it again afterwards; see [Adaptive concurrency](#adaptive-concurrency).
 
+- **Per-case repeats.** Set `options: { repeat: 5 }` on a case to sample it five times. A case overrides `defaultTest.options.repeat`, which overrides the run default from `--repeat` or `evals.repeat`. Use 1 to keep a case single-shot. Values range from 1 to 50. Repeated cases bypass the response cache.
 - **Repeats.** `--repeat 3` (or `repeat: 3`) sends every cell three times, one attempt after the other, to see how stable a prompt is. A cell passes only when every attempt passed, fails when any attempt failed, and is otherwise inconclusive, so the target's pass rate and the exit code stay strict. Each cell in the results gets `attempts` (status, reply, reason, score, latency and cost of each attempt) and `repeat` (`runs`, `pass`, `fail`, `inconclusive`, `passRate`, `flaky`, and the mean and standard deviation of the attempts' scores, where a pass without a threshold scores 1 and a fail 0). The cell's own reply and assertions are those of the first failed attempt, else the first inconclusive one, else the first; its cost, tokens, retries and time are the totals. A cell is **flaky** when some attempts passed and others failed. The text, markdown and HTML reports show `2/3 flaky` in the matrix, a flaky count per target and a list of flaky cells. The response cache is neither read nor written while cells repeat (a cached reply would repeat itself), and a cell that cannot be sent at all, such as one with a missing variable, is tried once. Repeats multiply the requests and their cost: `--validate` shows the total when the config sets `repeat`.
 
 None of this adds a network destination: the requests are the same ones the targets already make.
 
 ### Adaptive concurrency
 
-Both `redteam evals` and `redteam run --config` slow down when a target pushes back, and speed up again when it stops. The answers of `chat`, `http`, `anthropic` and `a2a` targets carry what the endpoint said, and the limiter for each target reads:
+Both `0 test` and `redteam run --config` slow down when a target pushes back, and speed up again when it stops. The answers of `chat`, `http`, `anthropic` and `a2a` targets carry what the endpoint said, and the limiter for each target reads:
 
 - **HTTP 429.** The number of requests let through at once is halved, down to 1. Requests that were already in flight when it was lowered do not lower it again, so one burst of 429s counts once. With a `Retry-After` (or a reset header), new requests to that target also wait until then, at most a minute.
 - **Remaining-quota headers.** `x-ratelimit-remaining-requests` / `-tokens` with their `-limit-` and `-reset-` headers (OpenAI, Azure and most compatible servers), `anthropic-ratelimit-requests-*` / `-tokens-*`, and the generic `ratelimit-remaining` / `x-ratelimit-remaining`. When an answer leaves less than 10% of a window, the number in flight is lowered before the endpoint starts refusing (to between half and three quarters, the less is left the lower). When a window is at 0 and names its reset, new requests wait for it, at most a minute.
@@ -1293,7 +1453,7 @@ A target that sends no such headers and no 429 runs exactly as configured. `redt
 
 For a gate with a threshold, a check against the last run and JUnit output, with templates for GitHub Actions, GitLab and Bitbucket, see [Red-team CI gate](/redteam-ci/). `--format junit` and `--format csv` write one test case per cell. `--format html -o report.html` writes one self-contained page (inline CSS, no script, a content-security-policy that forbids loading anything, so opening it makes no request) with the pass matrix, scores, latency, retries, cache hits and every cell that did not pass with its reason; all target and judge text is escaped. Several files at once work too (`-o results.json report.html live.jsonl`, each in the format of its extension), and `live.jsonl` gets one line per finished cell while the run goes; `--no-progress`, `--no-table` and `--cell-width <n>` keep CI logs short (see [Several files at once, streaming and quiet logs](/redteam-ci/#several-files-at-once-streaming-and-quiet-logs)).
 
-The same pattern as the [red team job in CI](/ci/#red-team-from-a-config-file-with-sarif): pin the actions by commit SHA, install a pinned 0, use test keys, and never run it for fork pull requests or `pull_request_target`. The step fails the job by itself through the exit code; the report step still runs.
+The example below uses the compatible `0security redteam evals` spelling for the pinned release. Pin actions by commit SHA, use test keys and never run this job for fork pull requests or `pull_request_target`. The step fails the job by itself through the exit code; the report step still runs.
 
 ```yaml
   prompt-evals:
@@ -1318,7 +1478,7 @@ The same pattern as the [red team job in CI](/ci/#red-team-from-a-config-file-wi
           SMALL_KEY: ${{ secrets.SMALL_TEST_KEY }}        # A test key with no production access
           ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_TEST_KEY }}
-        run: 0security redteam evals --config redteam.yaml --format md -o prompt-eval.md
+        run: 0security redteam evals --config evaluation.yaml --format md -o prompt-eval.md
       - name: Show the comparison
         if: always()
         run: cat prompt-eval.md >> "$GITHUB_STEP_SUMMARY"
@@ -1332,3 +1492,53 @@ The same pattern as the [red team job in CI](/ci/#red-team-from-a-config-file-wi
 Each cell is one request, so the cost is prompts x cases x targets, plus one judge request per model-graded assertion (up to `maxSteps + 2` for an `agent-rubric`, and one per `select-best` assertion and case). Keep the matrix small in pull requests and run a larger one on a schedule.
 
 Replies are untrusted text. The job summary is written from the report, which clips and cleans them, but do not paste a reply into a place that renders markdown from outsiders.
+
+## Set checks on spreadsheet rows
+
+CSV, TSV and XLSX rows can define checks alongside their inputs. For example, check an exact answer and measure its similarity to a reference.
+
+```csv
+question,__expected1,__expected2,__config:__expected2:metric,__config:__expected2:threshold,__metadata:group
+Capital of France?,Paris,similar:Paris,capital_match,0.9,geography
+```
+
+| Column | Meaning |
+| --- | --- |
+| `__expected`, `__expected1` … `__expected99` | One check per nonempty cell. Plain text means `equals`. Use `equals: https://example.org` for literal text that resembles a typed check. |
+| `__metric`, `__threshold` | Default metric identifier and score threshold (0 to 1) for checks in this row. Binary checks ignore the default score threshold. |
+| `__config:__expected:<key>` | Set a row-wide default for `metric`, `threshold`, `weight` (0 to 100) or `ignoreCase` (`true` or `false`). |
+| `__config:__expected2:<key>` | Override one setting for `__expected2`. The numbered check must be present on that row. |
+| `__prefix`, `__suffix` | Override the case's prompt prefix or suffix for this row. Blank cells keep the case setting. |
+| `__metadata:group` | Same as `__metadata_group`. Use either spelling for each metadata key. |
+
+A check can include its own threshold, such as `similar(0.8):Paris`. Indexed settings take precedence over the check's settings, which take precedence over defaults. Check options must be supported by the chosen check. Row defaults also apply to `assert_*` and `__assert` columns, leaving checks from the case and dataset config unchanged. Use `__assert` for structured checks. The ordinary `expected` column still supplies `{{expected}}`.
+
+## Compose variables explicitly
+
+Use `derivedVars` to build values from inputs or other declared templates. Ordinary variables, dataset cells and stored replies stay literal, even if they contain template syntax.
+
+```yaml
+evals:
+  prompts: [{id: greeting, template: "{{message}}"}]
+  defaultTest:
+    derivedVars:
+      message: "Hello {{display}}"
+  cases:
+    - id: example
+      vars: {name: Ada}
+      derivedVars:
+        display: "{{name | upper}}"
+      assert: [{type: equals, value: "Hello ADA"}]
+```
+
+The runner applies `transformVars` to inputs first and evaluates the declared fields in dependency order. A case can override a default declaration. Cycles and names that conflict with inputs are errors. Each case supports up to 30 derived fields, with 8,000 characters per template and 20,000 per rendered value. If a dataset row lacks a required input, supplies a conflicting field or produces an oversized result, the cell is inconclusive and the target receives nothing.
+
+## Convert legacy Excel datasets
+
+For a binary `.xls` file, use the [optional offline importer](https://github.com/0sec-labs/0security/tree/main/examples/legacy-xls) from a repository checkout. Pass the name of one sheet or omit `--sheet` to read the first sheet.
+
+```sh
+uv run examples/legacy-xls/import_xls.py old.xls cases.csv --sheet Regression
+```
+
+Use `dataset: cases.csv` in the config. The importer reads cached values without recalculating formulas or fetching links. Its Python dependency may need a one-time download. After it is cached, use `uv run --offline`. The main CLI reads CSV and `.xlsx` directly and does not need Python for them.

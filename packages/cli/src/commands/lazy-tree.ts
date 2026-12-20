@@ -17,6 +17,18 @@ import { addCommandStubs } from "../program.js";
 type Build = (scratch: Command) => Promise<void>;
 
 const SECTIONS: Readonly<Record<string, Build>> = {
+  async test(root) {
+    (await import("./ai-testing.js")).registerTestCommand(root);
+  },
+
+  async improve(root) {
+    (await import("./ai-testing.js")).registerImproveCommand(root);
+  },
+
+  async compare(root) {
+    (await import("./ai-testing.js")).registerCompareCommand(root);
+  },
+
   async scan(root) {
     (await import("./scan.js")).registerScanCommand(root);
   },
@@ -55,6 +67,10 @@ const SECTIONS: Readonly<Record<string, Build>> = {
 
   async evidence(root) {
     (await import("./evidence.js")).registerEvidenceCommand(root);
+  },
+
+  async verify(root) {
+    (await import("./formal-verify.js")).registerFormalVerifyCommand(root);
   },
 
   async findings(root) {

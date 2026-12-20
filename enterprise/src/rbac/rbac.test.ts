@@ -100,11 +100,17 @@ describe("routes", () => {
     expect(routePermission("DELETE", "/api/findings")).toBe("settings.write");
     expect(routePermission("DELETE", "/api/findings/fx-abc/impact-assessment")).toBe("findings.triage");
     expect(routePermission("GET", "/api/findings/export")).toBe("findings.read");
+    expect(routePermission("POST", "/api/scans/scan-1/claim")).toBe("threads.run");
+    expect(routePermission("POST", "/api/scans/scan-1/batches/2/result")).toBe("threads.run");
+    expect(routePermission("POST", "/api/scans/scan-1")).toBeNull();
     expect(routePermission("PATCH", "/api/redteam/runs/20261201T000000Z-aaaaaaaa")).toBe("findings.triage");
     expect(routePermission("DELETE", "/api/redteam/runs/20261201T000000Z-aaaaaaaa")).toBe("findings.triage");
     expect(routePermission("POST", "/api/redteam/runs/import")).toBe("findings.triage");
     expect(routePermission("GET", "/api/redteam/runs/20261201T000000Z-aaaaaaaa")).toBe("workspace.read");
     expect(routePermission("POST", "/api/redteam/setup")).toBe("settings.write");
+    expect(routePermission("PUT", "/api/redteam/datasets/regression")).toBe("prompts.write");
+    expect(routePermission("POST", "/api/redteam/datasets/regression/from-result")).toBe("prompts.write");
+    expect(routePermission("GET", "/api/redteam/datasets/regression")).toBe("workspace.read");
     expect(routePermission("POST", "/api/console/sessions")).toBe("threads.run");
     expect(routePermission("PATCH", "/api/console/settings")).toBe("settings.write");
     expect(routePermission("GET", "/api/console/settings")).toBe("workspace.read");

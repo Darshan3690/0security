@@ -17,6 +17,7 @@ export {
   isPrivateAddress,
   isAllowedLocalOrigin,
 } from "./http.js";
+export { noProxyMatches, proxyForUrl, proxySettingsFromEnv, redactProxyUrl, type EnvProxySettings } from "./proxy-env.js";
 export {
   validateCyberAccessProgram,
   createRuntime,
@@ -261,6 +262,45 @@ export type { ExecutedPocConfig, ExecutedPocRuntime } from "./executed-poc/index
 export { reproduceFinding } from "./reproduction/index.js";
 export type { ReproduceInput } from "./reproduction/index.js";
 
+// Refutation-first formal verification (Z3 SMT + Quint/TLC/Apalache + replay gate).
+export {
+  probeAllSolvers,
+  probeSolver,
+  pickBackend,
+  resolveSolverBinary,
+  Z3Backend,
+  QuintBackend,
+  TlcBackend,
+  ApalacheBackend,
+  SolverRegistry,
+  runFormalVerify,
+  BUILTIN_FORMAL_CASES,
+  formalCasesById,
+  loadFormalTarget,
+  FormalTargetUnsupportedError,
+  FORMAL_TARGET_UNSUPPORTED_MESSAGE,
+  findingFromFormalEvidence,
+  tenantIsolationSmt,
+  jwtMiddlewareSmt,
+  billingArithmeticSmt,
+  pathTraversalSmt,
+  parseZ3Output,
+  parseStateMachineOutput,
+  DEFAULT_MAX_REFINEMENTS,
+} from "./formal-verify/index.js";
+export type {
+  SolverBackend,
+  SolverProbe,
+  SolverQuery,
+  SolverResult,
+  FormalCase,
+  FormalCaseResult,
+  FormalVerifyOptions,
+  FormalVerifyReport,
+  ReplayFn,
+  LoadedFormalTarget,
+} from "./formal-verify/index.js";
+
 // ── Interactive operator console: unified conversational front-end that drives
 // the full tool registry through the real ToolExecutor + PiAiRuntime. ──
 export { configureSubagentLimits, subagentBatchLimit, subagentConcurrency, subagentDepthLimit, SUBAGENT_LIMIT_DEFAULTS } from "./agent/subagent-limits.js";
@@ -321,6 +361,7 @@ export * from "./engine-service.js";
 export * from "./report-export.js";
 
 export { sanitizedEnv } from "./shared/sanitized-env.js";
+export { isHoldoutCase } from "./shared/eval-holdout.js";
 // Captured request (Burp, raw HTTP, curl) to an http red-team target; also used by the console paste box.
 export * from "./shared/http-request-import.js";
 
@@ -370,3 +411,5 @@ export { extractCitedCodeSymbols, verifyFindingLocationInSource } from "./agent/
 // The sandbox an agent under red-team test runs in (see sandbox/agent.ts).
 export { agentSandboxAvailable, planAgentSandbox, newDenyTag, parseProxyAllowlist, startConnectProxy, type AgentSandboxInput, type AgentSandboxOptions, type AgentSandboxPlan, type ConnectProxy } from "./sandbox/index.js";
 export { describeAttempt, plantDecoys, watchSeatbeltDenials, SANDBOX_ATTEMPT_KINDS, type DenialWatch, type SandboxAttempt, type SandboxAttemptKind } from "./sandbox/index.js";
+
+export * from "./shared/improvement.js";

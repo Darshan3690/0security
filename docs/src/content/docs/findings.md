@@ -296,7 +296,7 @@ As with `--concurrency`, a running thread can pass its share by one turn, becaus
 
 A batch that ends on its cost ceiling, a time limit, or with units it never opened is not run again in the same command. It stays pending for `--resume`. A transient failure (dropped connection, rate limit, server error) is still retried, up to `--retries`.
 
-Workers speed up a scan only until the provider's quota is reached. Workers on one account share its quota, and a 429 pauses every worker. The quota belongs to your provider account, so check its page:
+Workers speed up a scan only until the provider's quota is reached. Workers on one account share its quota. A 429 pauses every in-process worker and, with `--join`, the coordinator hands out no new claim for the backoff (the provider's Retry-After when present, otherwise 1 s, 2 s, 4 s … up to 120 s). The quota belongs to your provider account, so check its page:
 
 - [Anthropic](https://platform.claude.com/docs/en/api/rate-limits): limits are set at the organization level.
 - [OpenAI](https://developers.openai.com/api/docs/guides/rate-limits): limits are defined at the organization and project level, and vary by model.
@@ -316,7 +316,7 @@ A scan run with `--serve-ledger` (or `--workers <n>`) is the coordinator: it own
 # scan scan-1a2b3c4d: ...
 
 # on each worker, at the coordinator's commit
-export ZERO_LEDGER_TOKEN=<the coordinator console's control token>
+export ZERO_LEDGER_TOKEN=<the coordinator's engine token, or its console's control token>
 0security scan ./repo --join http://127.0.0.1:4000 --scan-id scan-1a2b3c4d
 ```
 
@@ -324,13 +324,13 @@ export ZERO_LEDGER_TOKEN=<the coordinator console's control token>
 - The coordinator owns the budget: each claim carries a share of what is left of the coordinator's `--budget`, after the shares in flight. A worker's own `--budget` does not add money. A worker stops when the coordinator says the money is used up or nothing is left to claim.
 - A worker that dies stops renewing. Its lease lapses (17 minutes after the last renewal: the default batch time limit of 900 seconds plus 120) and the batch goes back to pending for the next claim; the lapse counts as a failed attempt of its units.
 - A worker on a different git `HEAD` is refused before it claims anything (exit 2). Uncommitted changes are reviewed as they are on disk, with a warning.
-- The token: `ZERO_LEDGER_TOKEN`, or, for a console on the same machine at the `--join` address, found without it. Plain `http://` to another machine needs `--allow-insecure-http`.
+- The token: `ZERO_LEDGER_TOKEN`, sent as `Authorization: Bearer`, or, for a console on the same machine at the `--join` address, found without it. When the coordinator's console runs in server mode or team mode, use its engine token: the value of the environment variable it names with `--engine-token-env`. The engine token reaches only the claim, lease and result routes of the ledger, and needs no sign-in; on a licensed server a signed-in account needs the `threads.run` permission for them. Plain `http://` to another machine needs `--allow-insecure-http`.
 - `--join` cannot be combined with `--serve-ledger`, `--workers`, `--resume`, `--rescan`, `--passes`, `--diff`, `--engine-url` or `--computer`. Exit 3 when a claimed batch was not reviewed or the worker stopped on time, budget or an interrupt.
 - The coordinator stores a worker's findings in its own findings database, so its report, `findings list` and `findings export --scan` include them. A flaw that two workers both report is stored once (same fingerprint), and the report merges the batches as it does for local ones. Findings count only for a batch the worker reviewed and only when its lease marked units reviewed: a late result for a batch another worker already finished adds none. A malformed finding refuses the whole result (HTTP 400) before anything is recorded. Imported findings are descriptive only: they arrive as `discovered` and `new`, without verification results. A worker on the same machine that shares the coordinator's console keeps its own thread.
 
 The console and workers a scan starts belong to it, in their own process groups. On SIGINT, SIGTERM or SIGHUP, or on exit, the scan sends SIGTERM, then SIGKILL after 3 seconds, and waits up to 10 seconds for the groups to empty. A batched scan cancels its threads, writes the partial report as `interrupted` and prints the `--resume` command. A second signal sends SIGKILL at once. A console you started yourself is not touched.
 
-One scan runs in one process. To split an audit across machines, scan one folder per machine, each with its own `HOME` (so no two processes share a findings database), and read the reports separately; each states its own coverage and no report covers the whole codebase. Never run two processes with `--resume` on one scan. A shared ledger across machines is not built; see the [design note](https://github.com/0sec-labs/0security/blob/main/docs/design/scan-concurrency.md).
+Never run two processes with `--resume` on one scan: they would both plan and pay for the same pending batches and can corrupt the ledger. Use `--serve-ledger` on one coordinator and `--join` on the workers instead (see above). Splitting by folder, each with its own `HOME` and report, remains the simple option when you do not need one shared coverage ledger; see the [design note](https://github.com/0sec-labs/0security/blob/main/docs/design/scan-concurrency.md).
 
 ### Read the JSON report
 
@@ -553,6 +553,26 @@ Report outcomes, and count findings across repositories:
 ```
 
 `export-fixes` lists each fix with its pull request and checks and counts merges ([details](/commands/#findings-export-fixes)). `rollup` counts open findings by severity, category, age and owner, and with `--since` shows opened, fixed and net; it also takes another scanner's SARIF as an input ([details](/commands/#findings-rollup)). `--owners <file>` maps repositories to owners, and `--history <file>` writes a dated snapshot archive.
+
+### Check a Kubernetes fix
+
+A lint command can pass even if a Pod still uses the host network. To check that setting directly, put [`manifestChecks` rules](/commands/#kubernetes-manifest-checks) in a policy file **outside the repository** and run a Pi fix.
+
+```bash
+0security findings fix 3f2a --pi --policy ~/.0/fix-policy.yaml --no-pr --format json
+```
+
+Match the full finding fingerprint and repository-relative YAML path. Identify the resource by API version, kind, name and optional namespace. Pick one boolean `target` and 1–16 `controls` that must stay correct. Paths start inside `spec`. For a Pod, `{id: network, field: [hostNetwork], expected: false, default: false}` accepts either changing `true` to `false` or removing the key. Without `default`, an absent key makes the comparison incomplete.
+
+Read `manifestCheck` in the JSON result or the verdict on stderr. A run with no matching rule has no verdict.
+
+| Verdict | Meaning |
+| --- | --- |
+| `PASS` | The target changed from the wrong value to the expected one. All controls matched before and after. |
+| `FAIL` | The target is still wrong (`UNRESOLVED`), a control changed to the wrong value (`REGRESSION`), or both. Check `failingIds`. |
+| `INVALID` | 0 could not read the fields unambiguously (`INCOMPLETE`), or the base already met the target or failed a control (`BASELINE_UNSUITABLE`). No conclusion about the fix is possible. |
+
+Only a pass for the exact published commit pair can appear in the pull request's checks section. This compares committed YAML up to 64 KiB per file. It does not render templates, inspect a cluster, run tests or establish CI status. Keep using `--test` for command checks. Manifest results leave the exit code and draft decision unchanged.
 
 ## Verified fixes
 

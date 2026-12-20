@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { downloadRemoteModel, dvcObjectPath, ociLayerName, parseBearerChallenge, parseBucketListing, parseDvcConfig, parseRemoteSource, RemoteSizeLimitError, RemoteSourceError, resolveDvcPointer, safeRelativePath, scanModelPath } from "./index.js";
+import { DownloadSession, downloadRemoteModel, dvcObjectPath, ociLayerName, parseBearerChallenge, parseBucketListing, parseDvcConfig, parseRemoteSource, RemoteSizeLimitError, RemoteSourceError, resolveDvcPointer, safeRelativePath, scanModelPath } from "./index.js";
 
 const evilPickle = Buffer.from("cos\nsystem\n(S'echo x'\ntR.", "latin1");
 const sha256 = (data: Buffer | string): string => createHash("sha256").update(data).digest("hex");
@@ -16,7 +16,7 @@ afterEach(async () => { for (const fn of cleanups.splice(0).reverse()) await fn(
 const tmp = (): string => { const dir = mkdtempSync(join(tmpdir(), "0-remote-test-")); cleanups.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
 
 type Handler = (req: IncomingMessage, res: ServerResponse, url: URL) => void;
-interface Mock { base: string; host: string; requests: Array<{ method: string; url: string; headers: IncomingMessage["headers"] }> }
+interface Mock { base: string; host: string; requests: Array<{ method: string; url: string; headers: IncomingMessage["headers"] }>; server: Server }
 async function serve(handler: Handler): Promise<Mock> {
   const requests: Mock["requests"] = [];
   const server: Server = createServer((req, res) => {
@@ -26,7 +26,7 @@ async function serve(handler: Handler): Promise<Mock> {
   await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
   cleanups.push(() => new Promise<void>(done => { server.closeAllConnections(); server.close(() => done()); }));
   const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
-  return { base: `http://${host}`, host, requests };
+  return { base: `http://${host}`, host, requests, server };
 }
 const send = (res: ServerResponse, status: number, body: string | Buffer, headers: Record<string, string> = {}): void => { res.writeHead(status, headers); res.end(body); };
 
@@ -398,5 +398,260 @@ describe("DVC pointers", () => {
     await expect(resolveDvcPointer(join(dir, "model.dvc"))).rejects.toThrow("plain relative path");
     writeFileSync(join(dir, "model.dvc"), "deps: []\n");
     await expect(resolveDvcPointer(join(dir, "model.dvc"))).rejects.toThrow("lists no outs");
+  });
+
+  it("refuses unsafe http(s) DVC remotes and invalid or negative out sizes before fetching", async () => {
+    const seen: string[] = [];
+    const spyingFetch = (async (url: string) => { seen.push(url); return new Response("meta", { status: 200 }); }) as typeof fetch;
+    for (const badUrl of ["http://169.254.169.254/latest", "https://169.254.169.254/latest", "http://2852039166/latest", "http://[::ffff:169.254.169.254]/latest", "https://168.63.129.16/machine", "https://metadata.google.internal/", "http://metadata.google.internal./x", "http://0.0.0.0:8080/dvc"]) {
+      const dir = project(badUrl, `outs:\n- md5: ${md5("a")}\n  path: model.pkl\n`);
+      await expect(resolveDvcPointer(join(dir, "model.dvc"), { allowNetwork: true, tempRoot: tmp(), fetch: spyingFetch })).rejects.toThrow(/Refused/);
+      expect(seen).toEqual([]);
+    }
+    const negDir = project("https://cdn.example.com/dvc", `outs:\n- md5: ${md5("a")}\n  size: -100\n  path: model.pkl\n`);
+    await expect(resolveDvcPointer(join(negDir, "model.dvc"), { allowNetwork: true, tempRoot: tmp(), fetch: spyingFetch })).rejects.toThrow("invalid size");
+    expect(seen).toEqual([]);
+    const overDir = project("https://cdn.example.com/dvc", `outs:\n- md5: ${md5("a")}.dir\n  hash: md5\n  size: 500\n  path: weights\n`);
+    await expect(resolveDvcPointer(join(overDir, "model.dvc"), { allowNetwork: true, maxBytes: 100, tempRoot: tmp(), fetch: spyingFetch })).rejects.toThrow("download limit");
+    expect(seen).toEqual([]);
+  });
+
+  it("still fetches from DVC remotes on an internal server over plain http", async () => {
+    const seen: string[] = [];
+    const serving = (async (url: string) => { seen.push(url); return new Response(evilPickle, { status: 200, headers: { "content-length": String(evilPickle.length) } }); }) as typeof fetch;
+    for (const remote of ["http://10.0.0.5:8080/dvc", "http://dvc-cache/store", "https://dvc.corp.internal/store", "http://dvc.example.com/store"]) {
+      const dir = project(remote, `outs:\n- md5: ${md5(evilPickle)}\n  size: ${evilPickle.length}\n  hash: md5\n  path: model.pkl\n`);
+      const result = await resolveDvcPointer(join(dir, "model.dvc"), { allowNetwork: true, tempRoot: tmp(), fetch: serving });
+      if (result.kind === "download") result.download.cleanup();
+      expect(result.kind).toBe("download");
+    }
+    expect(seen).toHaveLength(4);
+    expect(seen[0]).toBe(`http://10.0.0.5:8080/dvc/files/md5/${md5(evilPickle).slice(0, 2)}/${md5(evilPickle).slice(2)}`);
+  });
+
+  it("treats an empty size as absent and refuses fractional sizes", async () => {
+    const empty = project("/nowhere", `outs:\n- md5: ${md5("a")}\n  size:\n  path: model.pkl\n`);
+    writeFileSync(join(empty, "model.pkl"), "a");
+    expect((await resolveDvcPointer(join(empty, "model.dvc"))).kind).toBe("local");
+    const fractional = project("/nowhere", `outs:\n- md5: ${md5("a")}\n  size: 1.5\n  path: model.pkl\n`);
+    await expect(resolveDvcPointer(join(fractional, "model.dvc"))).rejects.toThrow("invalid size");
+  });
+});
+
+describe("DNS answers on the default transport", () => {
+  type Answer = Array<{ address: string; family: number }>;
+  const v4 = (address: string): Answer => [{ address, family: 4 }];
+  /** DNS stub: a fixed answer per name, or a function for answers that change between calls. */
+  function dns(table: Record<string, Answer | (() => Answer)>) {
+    const calls: string[] = [];
+    const lookup = async (hostname: string): Promise<Answer> => {
+      calls.push(hostname);
+      const entry = table[hostname];
+      if (!entry) throw new Error(`ENOTFOUND ${hostname}`);
+      return typeof entry === "function" ? entry() : entry;
+    };
+    return { lookup, calls };
+  }
+  const pointer = `outs:\n- md5: ${md5(evilPickle)}\n  size: ${evilPickle.length}\n  hash: md5\n  path: model.pkl\n`;
+  function project(remoteUrl: string): string {
+    const dir = tmp();
+    mkdirSync(join(dir, ".dvc"));
+    writeFileSync(join(dir, ".dvc", "config"), `[core]\n    remote = store\n['remote "store"']\n    url = ${remoteUrl}\n`);
+    writeFileSync(join(dir, "model.dvc"), pointer);
+    return dir;
+  }
+  const objectPath = `/store/${dvcObjectPath(md5(evilPickle), true)}`;
+
+  it("refuses a hostname that resolves to the metadata address, without connecting", async () => {
+    const { lookup, calls } = dns({ "models.example.test": v4("169.254.169.254"), "dvc.example.test": [{ address: "fd00:ec2::254", family: 6 }] });
+    await expect(downloadRemoteModel(parseRemoteSource("hf://org/model")!, { lookup, env: { HF_ENDPOINT: "https://models.example.test" }, tempRoot: tmp() }))
+      .rejects.toThrow("resolves to 169.254.169.254, a metadata or link-local address");
+    await expect(resolveDvcPointer(join(project("http://dvc.example.test/store"), "model.dvc"), { lookup, allowNetwork: true, tempRoot: tmp() }))
+      .rejects.toThrow(/Refused dvc\.example\.test: it resolves to fd00:ec2::254/);
+    expect(calls).toEqual(["models.example.test", "dvc.example.test"]);
+  });
+
+  it("still reads an internal DVC remote the user named, connecting to the address it checked", async () => {
+    const mock = await serve((req, res, url) => url.pathname === objectPath ? send(res, 200, evilPickle) : send(res, 404, ""));
+    const port = mock.host.split(":")[1]!;
+    const { lookup } = dns({ "dvc.corp.example": v4("127.0.0.1") });
+    const result = await resolveDvcPointer(join(project(`http://dvc.corp.example:${port}/store`), "model.dvc"), { lookup, allowNetwork: true, tempRoot: tmp() });
+    if (result.kind !== "download") throw new Error("expected a download");
+    cleanups.push(result.download.cleanup);
+    expect(result.download.files).toEqual([{ path: "model.pkl", size: evilPickle.length }]);
+    expect(mock.requests[0]?.headers.host).toBe(`dvc.corp.example:${port}`);
+  });
+
+  it("is not fooled by a DNS answer that changes between the check and the connection", async () => {
+    const mock = await serve((req, res, url) => url.pathname === objectPath ? send(res, 200, evilPickle) : send(res, 404, ""));
+    const port = mock.host.split(":")[1]!;
+    let answers = 0;
+    // First answer passes the check; every later answer is the metadata address a rebinding attacker swaps in.
+    const { lookup, calls } = dns({ "dvc.rebind.example": () => (answers++ === 0 ? v4("127.0.0.1") : v4("169.254.169.254")) });
+    const result = await resolveDvcPointer(join(project(`http://dvc.rebind.example:${port}/store`), "model.dvc"), { lookup, allowNetwork: true, tempRoot: tmp() });
+    if (result.kind !== "download") throw new Error("expected a download");
+    cleanups.push(result.download.cleanup);
+    // One resolution for the request: the connection went to the checked address, never to a second answer.
+    expect(calls).toEqual(["dvc.rebind.example"]);
+    expect(mock.requests).toHaveLength(1);
+    // The next request resolves again and gets the swapped answer: refused before connecting.
+    await expect(resolveDvcPointer(join(project(`http://dvc.rebind.example:${port}/store`), "model.dvc"), { lookup, allowNetwork: true, tempRoot: tmp() }))
+      .rejects.toThrow("metadata or link-local");
+    expect(mock.requests).toHaveLength(1);
+  });
+
+  it("checks the DNS answer of a redirect target too", async () => {
+    const mock = await serve((_req, res) => send(res, 302, "", { location: "https://cdn.example.test/tree" }));
+    const { lookup, calls } = dns({ "cdn.example.test": v4("169.254.169.254") });
+    await expect(downloadRemoteModel(parseRemoteSource("hf://org/model")!, { lookup, env: { HF_ENDPOINT: mock.base }, tempRoot: tmp() }))
+      .rejects.toThrow("Refused cdn.example.test: it resolves to 169.254.169.254");
+    expect(calls).toEqual(["cdn.example.test"]);
+    expect(mock.requests).toHaveLength(1);
+  });
+
+  it("reaches an internal address from a server-chosen URL only when the host the user named is internal", async () => {
+    const mock = await serve((_req, res) => send(res, 200, "{}"));
+    const port = mock.host.split(":")[1]!;
+    const { lookup } = dns({ "token.example.test": v4("127.0.0.1"), "registry.corp.example": v4("127.0.0.1") });
+    const session = new DownloadSession({ lookup, tempRoot: tmp() });
+    cleanups.push(() => session.cleanup());
+    await expect(session.request(`http://token.example.test:${port}/token`, {}, false, new URL("https://registry.example.com")))
+      .rejects.toThrow("resolves to the internal address 127.0.0.1");
+    expect(mock.requests).toHaveLength(0);
+    // The user named registry.corp.example and it answered from the internal network: its token service may be internal too.
+    await (await session.request(`http://registry.corp.example:${port}/v2/`)).body?.cancel();
+    expect(session.isInternalSource(new URL(`http://registry.corp.example:${port}`))).toBe(true);
+    expect((await session.request(`http://token.example.test:${port}/token`, {}, false, new URL(`http://registry.corp.example:${port}`))).status).toBe(200);
+  });
+});
+
+describe("through the operator's proxy", () => {
+  /** A forward proxy: absolute-URI (plain http) requests go to `handler`; CONNECT tunnels are recorded and refused with 403. */
+  async function fakeProxy(handler: Handler = (_req, res) => send(res, 404, "")) {
+    const mock = await serve(handler);
+    const connects: Array<{ target: string; auth: string | undefined }> = [];
+    mock.server.on("connect", (req: IncomingMessage, socket: import("node:net").Socket) => {
+      connects.push({ target: req.url ?? "", auth: req.headers["proxy-authorization"] });
+      socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+    });
+    return { ...mock, connects };
+  }
+  type Answer = Array<{ address: string; family: number }>;
+  const dnsCalls: string[] = [];
+  const noDns = async (hostname: string): Promise<Answer> => { dnsCalls.push(hostname); throw new Error(`unexpected DNS lookup of ${hostname}`); };
+  afterEach(() => { dnsCalls.length = 0; });
+  const pointer = `outs:\n- md5: ${md5(evilPickle)}\n  size: ${evilPickle.length}\n  hash: md5\n  path: model.pkl\n`;
+  function project(remoteUrl: string): string {
+    const dir = tmp();
+    mkdirSync(join(dir, ".dvc"));
+    writeFileSync(join(dir, ".dvc", "config"), `[core]\n    remote = store\n['remote "store"']\n    url = ${remoteUrl}\n`);
+    writeFileSync(join(dir, "model.dvc"), pointer);
+    return dir;
+  }
+  const objectPath = `/store/${dvcObjectPath(md5(evilPickle), true)}`;
+
+  it("sends plain http as an absolute-URI request to the proxy, without resolving the host, and notes it once", async () => {
+    const proxy = await fakeProxy((_req, res, url) => url.href === `http://dvc.example.test${objectPath}` ? send(res, 200, evilPickle) : send(res, 404, ""));
+    const notes: string[] = [];
+    const result = await resolveDvcPointer(join(project("http://dvc.example.test/store"), "model.dvc"), {
+      lookup: noDns, allowNetwork: true, tempRoot: tmp(), onNote: text => notes.push(text),
+      env: { HTTP_PROXY: `http://user:secret@${proxy.host}` },
+    });
+    if (result.kind !== "download") throw new Error("expected a download");
+    cleanups.push(result.download.cleanup);
+    expect(result.download.files).toEqual([{ path: "model.pkl", size: evilPickle.length }]);
+    expect(proxy.requests).toHaveLength(1);
+    expect(proxy.requests[0]).toMatchObject({ url: `http://dvc.example.test${objectPath}`, headers: { host: "dvc.example.test", "proxy-authorization": `Basic ${Buffer.from("user:secret").toString("base64")}` } });
+    expect(dnsCalls).toEqual([]);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain(`the proxy http://${proxy.host}`);
+    expect(notes[0]).not.toContain("secret");
+  });
+
+  it("opens a CONNECT tunnel for https and reports a refused tunnel", async () => {
+    const proxy = await fakeProxy();
+    await expect(downloadRemoteModel(parseRemoteSource("hf://org/model")!, {
+      lookup: noDns, tempRoot: tmp(), onNote: () => undefined,
+      env: { HTTPS_PROXY: `http://u:p%40ss@${proxy.host}`, HF_ENDPOINT: "https://models.example.test" },
+    })).rejects.toThrow("The proxy refused the tunnel to models.example.test:443 (HTTP 403)");
+    expect(proxy.connects).toEqual([{ target: "models.example.test:443", auth: `Basic ${Buffer.from("u:p@ss").toString("base64")}` }]);
+    expect(proxy.requests).toHaveLength(0);
+    expect(dnsCalls).toEqual([]);
+  });
+
+  it("still refuses metadata and link-local literals in any spelling, and metadata names, before reaching the proxy", async () => {
+    const proxy = await fakeProxy();
+    const env = { HTTP_PROXY: proxy.base, HTTPS_PROXY: proxy.base };
+    for (const endpoint of ["http://169.254.169.254", "https://2852039166", "https://[::ffff:169.254.169.254]", "https://[::ffff:a9fe:a9fe]", "https://[64:ff9b::a9fe:a9fe]", "https://[fd00:ec2::254]", "https://168.63.129.16", "https://metadata.google.internal", "https://metadata.google.internal."]) {
+      await expect(downloadRemoteModel(parseRemoteSource("hf://org/model")!, { lookup: noDns, tempRoot: tmp(), onNote: () => undefined, env: { ...env, HF_ENDPOINT: endpoint } }))
+        .rejects.toThrow(/Refused|metadata or link-local/);
+    }
+    expect(proxy.requests).toHaveLength(0);
+    expect(proxy.connects).toHaveLength(0);
+  });
+
+  it("applies the redirect and token-realm rules to hops through the proxy", async () => {
+    const proxy = await fakeProxy((_req, res, url) => url.hostname === "models.example.test" ? send(res, 302, "", { location: "http://169.254.169.254/latest" }) : send(res, 404, ""));
+    const env = { HTTP_PROXY: proxy.base, HF_ENDPOINT: "http://models.example.test" };
+    await expect(downloadRemoteModel(parseRemoteSource("hf://org/model")!, { lookup: noDns, tempRoot: tmp(), onNote: () => undefined, env }))
+      .rejects.toThrow("Refused redirect to unsafe target http://169.254.169.254");
+    expect(proxy.requests.map(request => new URL(request.url).hostname)).toEqual(["models.example.test"]);
+    // A server-chosen URL (a token realm) on an internal name or literal is refused when the host the user named is public.
+    const session = new DownloadSession({ lookup: noDns, tempRoot: tmp(), onNote: () => undefined, env: { HTTP_PROXY: proxy.base, HTTPS_PROXY: proxy.base } });
+    cleanups.push(() => session.cleanup());
+    const registry = new URL("https://registry.example.com");
+    await expect(session.request("https://token.corp.internal/token", {}, false, registry)).rejects.toThrow("Refused token.corp.internal: it is an internal host");
+    await expect(session.request("http://10.0.0.5/token", {}, false, registry)).rejects.toThrow("resolves to the internal address 10.0.0.5");
+    await expect(session.request("https://[::ffff:169.254.169.254]/token", {}, false, registry)).rejects.toThrow("metadata or link-local");
+    expect(proxy.requests).toHaveLength(1);
+    expect(proxy.connects).toHaveLength(0);
+    // The user named an internal registry: its internal realm is allowed, and goes through the proxy.
+    await expect(session.request("https://token.corp.internal/token", {}, false, new URL("https://registry.corp.internal"))).rejects.toThrow("The proxy refused the tunnel to token.corp.internal:443");
+    expect(proxy.connects.map(connect => connect.target)).toEqual(["token.corp.internal:443"]);
+  });
+
+  it("honours NO_PROXY: an exempt host is resolved, checked and reached directly", async () => {
+    const proxy = await fakeProxy();
+    const mock = await serve((_req, res, url) => url.pathname === objectPath ? send(res, 200, evilPickle) : send(res, 404, ""));
+    const port = mock.host.split(":")[1]!;
+    const lookups: string[] = [];
+    const lookup = async (hostname: string): Promise<Answer> => { lookups.push(hostname); return [{ address: "127.0.0.1", family: 4 }]; };
+    const notes: string[] = [];
+    for (const noProxy of ["dvc.corp.example", ".corp.example", `localhost, *.corp.example:${port}`, "*"]) {
+      const result = await resolveDvcPointer(join(project(`http://dvc.corp.example:${port}/store`), "model.dvc"), {
+        lookup, allowNetwork: true, tempRoot: tmp(), onNote: text => notes.push(text), env: { HTTP_PROXY: proxy.base, no_proxy: noProxy },
+      });
+      if (result.kind !== "download") throw new Error("expected a download");
+      result.download.cleanup();
+    }
+    expect(lookups).toEqual(Array(4).fill("dvc.corp.example"));
+    expect(mock.requests).toHaveLength(4);
+    expect(proxy.requests).toHaveLength(0);
+    expect(notes).toEqual([]);
+    // A NO_PROXY entry for another port does not exempt the host.
+    await expect(resolveDvcPointer(join(project(`http://dvc.corp.example:${port}/store`), "model.dvc"), {
+      lookup, allowNetwork: true, tempRoot: tmp(), onNote: () => undefined, env: { HTTP_PROXY: proxy.base, NO_PROXY: "dvc.corp.example:1" },
+    })).rejects.toThrow("not in the DVC remote");
+    expect(proxy.requests).toHaveLength(1);
+  });
+
+  it("keeps the pinned direct path when no proxy is set", async () => {
+    const proxy = await fakeProxy();
+    const mock = await serve((_req, res, url) => url.pathname === objectPath ? send(res, 200, evilPickle) : send(res, 404, ""));
+    const port = mock.host.split(":")[1]!;
+    const lookups: string[] = [];
+    const lookup = async (hostname: string): Promise<Answer> => { lookups.push(hostname); return [{ address: "127.0.0.1", family: 4 }]; };
+    const notes: string[] = [];
+    // NO_PROXY alone, or a proxy for the other scheme, changes nothing.
+    for (const env of [{}, { NO_PROXY: "*" }, { HTTPS_PROXY: proxy.base }]) {
+      const result = await resolveDvcPointer(join(project(`http://dvc.corp.example:${port}/store`), "model.dvc"), { lookup, allowNetwork: true, tempRoot: tmp(), onNote: text => notes.push(text), env });
+      if (result.kind !== "download") throw new Error("expected a download");
+      result.download.cleanup();
+    }
+    expect(lookups).toHaveLength(3);
+    expect(mock.requests.map(request => request.headers.host)).toEqual(Array(3).fill(`dvc.corp.example:${port}`));
+    expect(proxy.requests).toHaveLength(0);
+    expect(proxy.connects).toHaveLength(0);
+    expect(notes).toEqual([]);
   });
 });

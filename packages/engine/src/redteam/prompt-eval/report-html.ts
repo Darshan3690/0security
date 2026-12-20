@@ -5,7 +5,7 @@
  * value is escaped and control characters are replaced.
  */
 import type { EvalCell } from "./run.js";
-import { flakyLines, METRIC_HEADER, metricRows, repeatMark, type EvalResults } from "./report.js";
+import { repeatSummary, failureReason, flakyLines, METRIC_HEADER, metricRows, repeatMark, type EvalResults } from "./report.js";
 
 const esc = (value: unknown): string => String(value ?? "").replace(/[&<>"'`]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;", "`": "&#96;" })[ch]!);
 // eslint-disable-next-line no-control-regex
@@ -25,12 +25,9 @@ code,pre{font:13px/1.45 ui-monospace,Menlo,monospace}pre{background:#f6f6f6;padd
 
 const mark = (cell: EvalCell | undefined): string => (cell ? `<span class="${cell.status}">${cell.status === "pass" ? "pass" : cell.status === "fail" ? "FAIL" : "inconclusive"}</span>${cell.score !== undefined ? ` <span class="note">${cell.score.toFixed(2)}</span>` : ""}${cell.repeat ? ` <span class="${cell.repeat.flaky ? "flaky" : "note"}">${esc(repeatMark(cell))}</span>` : ""}` : "-");
 
-function reason(cell: EvalCell): string {
-  return cell.note ?? cell.assertions.filter(a => a.status !== "pass").map(a => `${a.type}: ${a.detail}`).join("; ");
-}
-
 /** The report as one HTML document. */
 export function renderEvalHtml(results: EvalResults): string {
+  const repeated = repeatSummary(results);
   const names = results.targets.map(t => t.target);
   const keys: string[] = [];
   const byKey = new Map<string, Map<string, EvalCell>>();
@@ -41,14 +38,14 @@ export function renderEvalHtml(results: EvalResults): string {
   }
   const bad = results.cells.filter(c => c.status !== "pass");
   const detail = (cell: EvalCell): string => `<details${cell.status === "fail" ? " open" : ""}><summary><span class="${cell.status}">${esc(cell.status)}</span> ${esc(cell.target)} / ${esc(cell.prompt)} / ${esc(cell.case)} <span class="note">(${cell.repeat ? `${esc(repeatMark(cell))} attempts passed, ` : ""}${esc(ms(cell.latencyMs))}${cell.retries ? `, ${cell.retries} retr${cell.retries === 1 ? "y" : "ies"}` : ""}${cell.cached ? ", cached" : ""})</span></summary>
-<p>${esc(clip(reason(cell) || "no reason recorded", REASON_CAP))}</p>${cell.reply !== undefined ? `<pre>${esc(clip(cell.reply, REPLY_CAP))}</pre>` : `<p class="note">The target gave no reply.</p>`}${cell.attempts ? `<ol class="note">${cell.attempts.map(a => `<li><span class="${a.status}">${esc(a.status)}</span>${a.score !== undefined ? ` ${a.score.toFixed(2)}` : ""}${a.reason ? `: ${esc(clip(a.reason, 200))}` : ""}</li>`).join("")}</ol>` : ""}</details>`;
+<p>${esc(clip(failureReason(cell) || "no reason recorded", REASON_CAP))}</p>${cell.reply !== undefined ? `<pre>${esc(clip(cell.reply, REPLY_CAP))}</pre>` : `<p class="note">The target gave no reply.</p>`}${cell.attempts ? `<ol class="note">${cell.attempts.map(a => `<li><span class="${a.status}">${esc(a.status)}</span>${a.score !== undefined ? ` ${a.score.toFixed(2)}` : ""}${a.reason ? `: ${esc(clip(a.reason, 200))}` : ""}</li>`).join("")}</ol>` : ""}</details>`;
   const exit = results.exitCode === 0 ? "every target passed at or above the threshold" : results.exitCode === 1 ? "a target is below the threshold" : "inconclusive; an inconclusive cell is never counted as a pass";
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Prompt eval report</title><style>${CSS}</style></head><body>
 <h1>Prompt eval report</h1>
 <p>Threshold ${esc(pct(results.minPass))} of cells must pass. Exit ${results.exitCode}: ${esc(exit)}.${results.stopped ? " The run was stopped early; results are incomplete." : ""}</p>
 <h2>Targets</h2>
-${results.repeat ? `<p class="note">Each cell ran ${results.repeat} times; a cell passes only when every attempt passed.</p>` : ""}
-<table><tr><th>Target</th><th>Kind</th><th>Passed</th><th>Failed</th><th>Inconclusive</th>${results.repeat ? "<th>Flaky</th>" : ""}<th>Pass rate</th><th>Result</th></tr>${results.targets.map(t => `<tr><td>${esc(t.target)}</td><td>${esc(t.kind)}</td><td>${t.pass}/${t.total}</td><td>${t.fail}</td><td>${t.inconclusive}</td>${results.repeat ? `<td>${t.flaky ?? 0}</td>` : ""}<td>${esc(pct(t.passRate))}</td><td class="${t.verdict === "pass" ? "pass" : t.verdict === "below-threshold" ? "fail" : "inconclusive"}">${esc(t.verdict)}</td></tr>`).join("")}</table>
+${repeated ? `<p class="note">${esc(repeated)}</p>` : ""}
+<table><tr><th>Target</th><th>Kind</th><th>Passed</th><th>Failed</th><th>Inconclusive</th>${repeated ? "<th>Flaky</th>" : ""}<th>Pass rate</th><th>Result</th></tr>${results.targets.map(t => `<tr><td>${esc(t.target)}</td><td>${esc(t.kind)}</td><td>${t.pass}/${t.total}</td><td>${t.fail}</td><td>${t.inconclusive}</td>${repeated ? `<td>${t.flaky ?? 0}</td>` : ""}<td>${esc(pct(t.passRate))}</td><td class="${t.verdict === "pass" ? "pass" : t.verdict === "below-threshold" ? "fail" : "inconclusive"}">${esc(t.verdict)}</td></tr>`).join("")}</table>
 <h2>Pass matrix</h2>
 <p class="note">One row per prompt and case, one column per target. A score appears when the case has a threshold.</p>
 ${keys.length ? `<table><tr><th>Prompt</th><th>Case</th>${names.map(n => `<th>${esc(n)}</th>`).join("")}</tr>${keys.map(key => { const [prompt, evalCase] = key.split("\u0000"); return `<tr><td>${esc(prompt)}</td><td>${esc(evalCase)}</td>${names.map(n => `<td>${mark(byKey.get(key)!.get(n))}</td>`).join("")}</tr>`; }).join("")}</table>` : `<p class="note">No cells ran.</p>`}
@@ -56,7 +53,7 @@ ${results.metrics ? `<h2>Metrics</h2>
 <p class="note">Named metrics come from <code>metric:</code> on assertions: the mean is the average score of the conclusive results (1 for a pass, 0 for a fail, or the check's score). Derived metrics are computed from them; n/a means there was nothing to compute from.</p>
 ${metricRows(results.metrics).length ? `<table><tr>${METRIC_HEADER.map(h => `<th>${esc(h[0]!.toUpperCase() + h.slice(1))}</th>`).join("")}</tr>${metricRows(results.metrics).map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</table>` : `<p class="note">No metric results.</p>`}
 ${results.metrics.derived.length ? `<ul>${results.metrics.derived.map(d => `<li><code>${esc(d.name)} = ${esc(clip(d.formula, 500))}</code></li>`).join("")}</ul>` : ""}` : ""}
-${results.repeat ? `<h2>Flaky cells</h2>
+${repeated ? `<h2>Flaky cells</h2>
 ${flakyLines(results).length ? `<ul>${flakyLines(results).map(f => `<li>${esc(clip(f, 400))}</li>`).join("")}</ul>` : `<p class="note">No cell both passed and failed across its attempts.</p>`}
 ` : ""}${results.suggestedPrompts?.length ? `<h2>Suggested prompts</h2>
 <p class="note">Written by your generation model for this run; copy a better one into <code>evals.prompts</code>.</p>

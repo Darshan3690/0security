@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { checkBomAgainstOsv, generateSbom, packageUrl, parseCargoLock, parseComposerLock, parseGemfileLock, parseGoMod, parseGradleLock, parseMixLock, parseNugetLock, parsePubspecLock, parseNpmLock, parsePipfileLock, parsePnpmLock, parsePoetryLock, parseRequirements, parseYarnLock } from "./index.js";
 
@@ -23,6 +23,16 @@ describe("lockfile parsers", () => {
     const v1Alias = JSON.stringify({ lockfileVersion: 1, dependencies: { "my-lodash": { version: "npm:lodash@4.17.21" } } });
     expect(names(parseNpmLock(v1Alias))).toEqual(["lodash@4.17.21"]);
     expect(parseNpmLock("not json")).toEqual([]);
+  });
+  it("npm: workspaces keep their package name and their links to each other", () => {
+    // As npm 11 writes it: no `name` for a workspace whose folder has the same name.
+    const lock = JSON.stringify({ lockfileVersion: 3, packages: { "": { name: "root", workspaces: ["packages/*"] }, "node_modules/@demo/core": { resolved: "packages/core", link: true }, "node_modules/api": { resolved: "packages/api", link: true }, "node_modules/lodash": { version: "4.17.21" }, "packages/api": { version: "1.0.0", dependencies: { "@demo/core": "*" } }, "packages/core": { name: "@demo/core", version: "2.0.0", dependencies: { lodash: "^4" } } } });
+    const parsed = parseNpmLock(lock);
+    expect(parsed.map(item => [item.name, item.version, item.local, item.dependsOn])).toEqual([
+      ["lodash", "4.17.21", undefined, []],
+      ["api", "1.0.0", "workspace", [{ name: "@demo/core", version: "2.0.0" }]],
+      ["@demo/core", "2.0.0", "workspace", [{ name: "lodash", version: "4.17.21" }]],
+    ]);
   });
   it("pnpm: v9 keys with peer suffixes, v6 leading slash, v5 slash versions", () => {
     const lock = "lockfileVersion: '9.0'\npackages:\n  '@scope/name@1.2.3':\n    resolution: {integrity: x}\n  react-dom@18.2.0(react@18.2.0):\n    dev: true\n  /left-pad@1.3.0:\n    resolution: {integrity: y}\n  /old-style/2.0.1:\n    resolution: {integrity: z}\n";
@@ -165,6 +175,42 @@ describe("generateSbom", () => {
     expect(purls(files)).toEqual(expected);
     expect(purls(Object.fromEntries(Object.entries(files).map(([path, content]) => [path, content.replace(/\n/g, "\r\n")])))).toEqual(expected);
   });
+  it("follows `-r` includes of a requirements.txt, as pip does, but never out of the scanned folder", () => {
+    const outside = mkdtempSync(join(tmpdir(), "0-sbom-outside-")); dirs.push(outside);
+    writeFileSync(join(outside, "secret.txt"), "leaked==1.0.0\n");
+    const root = folder({
+      // The layout many Django projects use: the top file only points at the real list.
+      // A byte-order mark before the first include, as Windows editors write it; then the forms pip accepts and the ones it must not follow.
+      "requirements.txt": `\uFEFF-r requirements/production.txt\n--requirement=requirements/tools.txt\n-r "requirements/dev deps.txt"\n-rrequirements/docs#v2.txt\n-c requirements/constraints.txt\n-r ${join(outside, "secret.txt")}\n-r ../${basename(outside)}/secret.txt\n-r \\\\server\\share\\r.txt\n-r file:requirements/constraints.txt\n-r https://example.com/r.txt\n`,
+      "requirements/production.txt": "-r base.txt  # shared\ngunicorn==21.2.0\n",
+      "requirements/dev deps.txt": "pytest==7.4.3\n",
+      "requirements/docs#v2.txt": "sphinx==7.2.6\n",
+      // A loop back to a file already read is not followed again.
+      "requirements/base.txt": "Django==4.2.7\n-r production.txt\n",
+      "requirements/tools.txt": "black==23.11.0\n",
+      "requirements/constraints.txt": "urllib3==2.0.7\n",
+    });
+    const sbom = generateSbom(root, { toolVersion: "0" });
+    expect(sbom.bom.components.map(component => component.purl)).toEqual(["pkg:pypi/black@23.11.0", "pkg:pypi/django@4.2.7", "pkg:pypi/gunicorn@21.2.0", "pkg:pypi/pytest@7.4.3", "pkg:pypi/sphinx@7.2.6"]);
+    expect(sbom.lockfiles).toEqual([{ path: "requirements.txt", label: "pip (pinned)", components: 5 }]);
+  });
+  it("stops following requirements includes after 64 files in one scan", () => {
+    const files: Record<string, string> = { "requirements.txt": Array.from({ length: 70 }, (_, index) => `-r part${index}.txt`).join("\n") };
+    for (let index = 0; index < 70; index += 1) files[`part${index}.txt`] = `package${index}==1.0.0\n`;
+    const sbom = generateSbom(folder(files), { toolVersion: "0" });
+    expect(sbom.bom.components).toHaveLength(64);
+    expect(sbom.truncated).toBe(true);
+  });
+  it("applies a private index in a shared include to every project that includes it", () => {
+    const sbom = generateSbom(folder({
+      "shared/index.txt": "--index-url https://pypi.internal.example/simple\n",
+      "api/requirements.txt": "-r ../shared/index.txt\ninternal-api==1.0.0\n",
+      "web/requirements.txt": "-r ../shared/index.txt\ninternal-web==1.0.0\n",
+    }), { toolVersion: "0" });
+    const local = (name: string) => (sbom.bom.components.find(component => component.name === name) as { properties?: Array<{ name: string; value: string }> } | undefined)?.properties?.find(property => property.name === "0:local")?.value;
+    expect([local("internal-api"), local("internal-web")]).toEqual(["private-registry", "private-registry"]);
+    expect(sbom.truncated).toBe(false);
+  });
 });
 
 describe("checkBomAgainstOsv", () => {
@@ -192,5 +238,12 @@ describe("checkBomAgainstOsv", () => {
   it("refuses an SBOM with nothing to check, and reports a failed lookup", async () => {
     await expect(checkBomAgainstOsv({ components: [] })).rejects.toThrow("no components");
     await expect(checkBomAgainstOsv(bom, { fetch: (async () => new Response("x", { status: 503 })) as typeof fetch })).rejects.toThrow("503");
+  });
+  it("ignores extra OSV querybatch results beyond the queried slice length", async () => {
+    const res = await checkBomAgainstOsv({ components: [{ purl: "pkg:npm/safe@1.0.0" }] }, {
+      baseUrl: "https://osv.test",
+      fetch: (async () => new Response(JSON.stringify({ results: [{ vulns: [] }, { vulns: [{ id: "GHSA-extra" }] }] }))) as typeof fetch,
+    });
+    expect(res).toMatchObject({ checked: 1, advisories: [], withoutDetails: 0 });
   });
 });

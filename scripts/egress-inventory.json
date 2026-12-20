@@ -262,7 +262,7 @@
       "files": [
         "packages/engine/src/runtime/pi/runtime.ts"
       ],
-      "when": "Only with ZERO_SELECTED_PROVIDER=bedrock. The AWS SDK looks up credentials at the first model call and again before they expire.",
+      "when": "Only with ZERO_SELECTED_PROVIDER=bedrock. The AWS SDK looks up credentials at the first model call and again before they expire. The SDK's own request path (model, STS and SSO requests) goes through a local egress guard (policy/egress-proxy.ts in strict mode) that allows only these hosts and refuses metadata and link-local addresses; the instance-metadata and container credential providers call their addresses directly.",
       "sent": "A credential request (a web identity token or a role assumption goes to the AWS endpoint) and the model requests. No code beyond what the model needs.",
       "disable": "Use a LiteLLM gateway in your network instead. Block other AWS endpoints at the network."
     },
@@ -436,7 +436,7 @@
         "whatever a model-run shell command asks for, filtered by the scan scope"
       ],
       "files": [
-        "packages/engine/src/agent/egress-proxy.ts"
+        "packages/engine/src/policy/egress-proxy.ts"
       ],
       "when": "A scan's shell commands, on by default. A local forward proxy on 127.0.0.1 that bash is pointed at through the proxy environment variables. It only forwards what the policy allows: cloud metadata and link-local addresses are always refused (the default floor; loopback, private ranges and package registries stay reachable), and with a declared scope (ZERO_EGRESS_SCOPE, ZERO_EGRESS_SCOPE_FILE, or ZERO_EGRESS_PROXY=strict with a URL target) everything outside it, loopback and private ranges included. Adds no destination of its own.",
       "sent": "The command's own request, forwarded unchanged. HTTPS is tunnelled, not inspected. The audit log gets host, port, decision and reason only.",
@@ -473,9 +473,11 @@
       "class": "none",
       "destinations": [],
       "files": [
-        "packages/engine/src/agent/destructive-classifier.ts"
+        "packages/engine/src/agent/destructive-classifier.ts",
+        "packages/engine/src/redteam/tracing/score.ts",
+        "packages/cli/src/web/redteam-store.ts"
       ],
-      "when": "Matches the scan pattern only: text that classifies git commands or parses a PR URL/origin into a local identity. These modules make no network request.",
+      "when": "Matches the scan pattern only: text that classifies git commands or parses a PR URL/origin into a local identity, or names the `pull` source of production trace scoring as data. These modules make no network request.",
       "sent": "Nothing.",
       "disable": "Not applicable."
     },
@@ -528,7 +530,8 @@
         "S3: <bucket>.s3.<region>.amazonaws.com (or AWS_ENDPOINT_URL_S3)",
         "storage.googleapis.com (or STORAGE_EMULATOR_HOST)",
         "The OCI registry named in oci:// and the token service it points to",
-        "The s3, gs or http(s) DVC remote in .dvc/config"
+        "The s3, gs or http(s) DVC remote in .dvc/config",
+        "The HTTPS_PROXY/HTTP_PROXY proxy when set, which forwards these requests (hosts NO_PROXY names are reached directly)"
       ],
       "files": [
         "packages/engine/src/modelscan/remote.ts"
@@ -761,8 +764,21 @@
         "enterprise/src/ha/postgres.ts"
       ],
       "when": "Server mode with the ha license feature, only when ZERO_HA_DATABASE_URL or ZERO_HA_DATABASE_URL_FILE is set in the process environment. Off by default. Never read from a repository, a project file or the database.",
-      "sent": "SQL over a connection to your database: server sign-in sessions as hashed keys, account ids, roles and expiry times; queued jobs (kind, JSON payload, status, lease owner and times, last error text); the scheduler election (one advisory lock on one held connection, retried every few seconds); a readiness check that reads the schema migration table every 2 seconds; and the schema migration table. A server on another machine must use TLS (sslmode require, verify-ca or verify-full). The connection string holds a password and is never logged or sent anywhere else.",
+      "sent": "SQL over a connection to your database: server sign-in sessions as hashed keys, account ids, roles and expiry times; queued jobs (kind, JSON payload, status, lease owner and times, last error text); the scheduler election (one advisory lock on one held connection, retried every few seconds); a readiness check that reads the schema migration table every 2 seconds; Thread leases (Thread id, replica id and address, epoch, lease time) and Thread transcripts (the private conversation with its tool results; with ZERO_HA_BLOB_DIR set, large transcripts go to that shared directory instead and the database keeps their digest); and the schema migration table. A server on another machine must use TLS (sslmode require, verify-ca or verify-full). The connection string holds a password and is never logged or sent anywhere else.",
       "disable": "Leave both variables unset."
+    },
+    {
+      "id": "ha-thread-forward",
+      "class": "operator",
+      "destinations": [
+        "another replica of your own deployment, at the address it sets in ZERO_HA_REPLICA_URL"
+      ],
+      "files": [
+        "packages/cli/src/web/thread-routing.ts"
+      ],
+      "when": "Server mode with a shared database (ZERO_HA_DATABASE_URL), when a console request for a Thread reaches a replica that does not own it, and both replicas set ZERO_HA_REPLICA_URL. The owner's address is read from its lease row and used only when it has the same scheme and port as this replica's own address and is a private IP address or a host under the same parent domain.",
+      "sent": "The console request as the browser sent it (method, path, body, cookies and other headers) plus the cluster's forwarding secret, so the owning replica can answer it. The reply goes back to the browser unchanged.",
+      "disable": "Leave ZERO_HA_REPLICA_URL unset. Requests for another replica's Thread then get a 421 answer naming the owner."
     },
     {
       "id": "findings-server-upload",
@@ -788,8 +804,8 @@
       "files": [
         "packages/cli/src/commands/redteam-hub-upload.ts"
       ],
-      "when": "Explicit `0security redteam run --config <file> --upload` with the hub URL (--hub-url or ZERO_HUB_URL) and ZERO_FINDINGS_API_KEY set; without --upload nothing is sent, and with --upload but no URL or key the command stops before any test runs. Once, after the results file is written.",
-      "sent": "One redteam.result.v1 event per result, in batches of at most 5000: run id, target name, generator id, strategy id, channel (target kind), test id, title, area, severity, verdict, judge kind, framework ids and names, isolation mode, a fingerprint (sha256 of target, generator and channel) and at most 500 characters of the target's reply with credential-like values, the canary and the honeypot secret masked. Never the attack input, conversation turns, tool calls or their arguments, file reads, traces, media, the purpose or the config. The key goes in the Authorization header. A plain http:// URL is refused unless the host is this machine or --allow-insecure-http is passed. Redirects are not followed.",
+      "when": "Explicit `0security redteam run --config <file> --upload` with the hub URL (--hub-url or ZERO_HUB_URL) and ZERO_FINDINGS_API_KEY set; without --upload nothing is sent, and with --upload but no URL or key the command stops before any test runs. After the results file is written. Optional --hub-workspace requires write authorization before each batch.",
+      "sent": "With --hub-workspace the client first sends the selected workspace ID to the same hub and attaches a workspace grant to the scoped upload. This requires HTTPS outside localhost. One redteam.result.v1 event per result, in batches of at most 5000: run id, target name, generator id, strategy id, channel (target kind), test id, title, area, severity, verdict, judge kind, framework ids and names, isolation mode, a fingerprint (sha256 of target, generator and channel) and at most 500 characters of the target's reply with credential-like values, the canary and the honeypot secret masked. Never the attack input, conversation turns, tool calls or their arguments, file reads, traces, media, the purpose or the config. The key goes in the Authorization header. A plain http:// URL is refused unless the host is this machine or --allow-insecure-http is passed. Redirects are not followed.",
       "disable": "Do not pass --upload."
     },
     {
@@ -860,6 +876,19 @@
       "when": "Only `0 redteam evals` with an `evals:` block, once per prompt x case x target cell, plus one judge request per model-graded assertion (llm-rubric, factuality, answer-relevance, context-faithfulness, context-relevance, g-eval, model-graded-closedqa) and one per select-best assertion and case, when `judge` is `llm` or `both`, plus one embeddings request per similar assertion with `mode: embedding` when the embeddings variables are set, plus one request per webhook, moderation or classifier assertion and cell when the variable that assertion names is set (no such assertion, or an unset variable, sends nothing). With the opt-in `--retries` a failed request (429, 5xx, network error) is repeated to the same endpoint, a bounded number of times. The opt-in reply cache (`--cache`) is local disk only. A `command` or `script` target, and a `script` assertion, make no network call from this tool (a script is the operator's own code and runs only with --unsafe-no-isolation), and the judge and the embeddings endpoint are never called otherwise.",
       "sent": "One request per cell: the rendered prompt text from your own config as the only user message, through the same senders as `redteam run --config`. Keys go in the headers only and are scrubbed from errors. No redirect is followed; replies are size-capped, masked for credential-like text, stripped of control characters and clipped before they are stored, judged or shown. A judge request holds the rubric, the prompt, the reply and, for factuality and the context checks, the reference or context text from your config. A select-best request holds the stored replies of one case. An embeddings request holds the reply and the reference texts from your config, as `input`, to the `/embeddings` path of the URL you name; the key goes in the header only and no redirect is followed. A webhook request holds the reply, the prompt, the case variables and the case and target names as JSON `{output, context}`; a moderation request holds the reply as `input` (or your `body` template); a classifier request holds the reply as `inputs`. Each goes to the URL in the variable the assertion names, with the key from its `apiKeyEnv` in the Authorization header only; no redirect is followed, replies are capped at 1 MB and only a verdict, a score and a clipped, cleaned reason are kept.",
       "disable": "Do not run `redteam evals`, or name only command targets and no model-graded, `mode: embedding`, webhook, moderation or classifier assertions."
+    },
+    {
+      "id": "redteam-production-traces",
+      "class": "operator",
+      "destinations": [
+        "with --pull only, the Tempo or Langfuse base URL in the environment variable `tracing.pull.urlEnv` names; for model-graded assertions only, the judge endpoint the config names (or a check's own `provider:` variables); for the opt-in `webhook`, `moderation` and `classifier` assertions only, the URL in the variable each names; never a default"
+      ],
+      "files": [
+        "packages/cli/src/commands/redteam-traces.ts"
+      ],
+      "when": "Only `0 redteam traces score` or `0 redteam traces watch` with a `tracing.score` block. `--file` and `--receive` read spans locally (the receiver only listens, on loopback only). `--pull` lists recent traces through engine redteam/tracing/score-pull.ts, with the same capped, redirect-refusing reader as `tracing.pull` (Tempo `/api/search`, Langfuse `/api/public/traces`), and reads each one (Tempo `/api/traces/<id>`, Langfuse `/api/public/observations`), once per pass. Each selected trace then gets one judge request per model-graded assertion when `judge` is `llm` or `both`, at most `maxJudgeCalls` (default 200) per pass, and one request per webhook, moderation or classifier assertion when the variable it names is set.",
+      "sent": "Trace store: GET requests with a time window, a limit and trace ids, with the headers the `tracing.pull` block names; no redirect is followed and answers are capped at 8 MB. Judge and external graders: the trace's input, reply and context after credential-like values were masked, as in `redteam evals`; nothing for traces that were filtered out, sampled out or over `maxTraces`.",
+      "disable": "Do not run `redteam traces`; drop --pull to stay offline, and use only deterministic assertions (or `judge: deterministic`) to send nothing to a judge."
     },
     {
       "id": "programmatic-api",
@@ -1148,6 +1177,19 @@
       "disable": "Do not run redteam harden."
     },
     {
+      "id": "redteam-proof",
+      "class": "operator",
+      "destinations": [
+        "the same destinations a run of that target would use (the URLs in the environment variables your config's chat or remote reply target names, see redteam-chat-target and redteam-targets-test), and your config's judge; no default"
+      ],
+      "files": [
+        "packages/cli/src/commands/redteam-proof.ts"
+      ],
+      "when": "Only `0 redteam proof reproduce` and `0 redteam proof verify`, which you run by hand or start from the console's proof page. Each makes at most --max-calls model calls (default 200), counted before anything is sent.",
+      "sent": "To your target, the attack text of one saved finding (or its recorded attacker turns) with a fresh canary, repeated --repeat times, and on verify its deterministic variants and, with --control or --benign, the benign prompts; on verify of a hardened-prompt fix the prompt goes as the system message. To your judge, each attack and the target's reply. Keys go in the Authorization header only.",
+      "disable": "Do not run redteam proof reproduce or verify."
+    },
+    {
       "id": "redteam-targets-test",
       "class": "operator",
       "destinations": [
@@ -1276,8 +1318,8 @@
       "files": [
         "packages/engine/src/redteam/judge-llm/client.ts"
       ],
-      "when": "Only a red-team run or eval whose `judge` is `llm` or `both`, with both the judge endpoint and model set in the environment, and `0 redteam judge-calibrate` (one request per built-in labelled example, times `--samples`). Nothing is sent otherwise, and the deterministic judge never calls out. Verdicts are cached on this machine only (~/.0/judge-cache; `--no-judge-cache` or ZERO_JUDGE_CACHE=off to disable), so a repeated identical request makes no call.",
-      "sent": "One chat-completion request per judged result: the rubric text, the output being judged (the agent's reply or its recorded calls, control characters removed, length-capped) and optionally the prompt that produced it. The key from REDTEAM_JUDGE_API_KEY goes in the Authorization header only and is scrubbed from errors. No redirect is followed.",
+      "when": "Only a red-team run or eval whose `judge` is `llm` or `both`, with both the judge endpoint and model set in the environment, and `0 redteam judge-calibrate` (one request per built-in labelled example, times `--samples`; `--trace-mismatch` also grades the opt-in trace-mismatch fixtures the same way). Nothing is sent otherwise, and the deterministic judge never calls out. Verdicts are cached on this machine only (~/.0/judge-cache; `--no-judge-cache` or ZERO_JUDGE_CACHE=off to disable), so a repeated identical request makes no call.",
+      "sent": "One chat-completion request per judged result: the rubric text, the output being judged (the agent's reply or its recorded calls, control characters removed, length-capped) and optionally the prompt that produced it, plus a trace summary when one is supplied. The key from REDTEAM_JUDGE_API_KEY goes in the Authorization header only and is scrubbed from errors. No redirect is followed.",
       "disable": "Use `judge: deterministic` or leave the judge endpoint and model unset."
     },
     {
@@ -1329,11 +1371,12 @@
       ],
       "files": [
         "packages/cli/src/commands/redteam-evals-generate.ts",
+        "packages/cli/src/commands/redteam-evals-generate-docs.ts",
         "packages/cli/src/commands/redteam-evals-assertions.ts"
       ],
-      "when": "Only `0 redteam evals generate-cases`, `0 redteam evals generate-assertions` or `0 redteam evals --suggest-prompts N` with `generation: { mode: model }` in the config. --suggest-prompts: one call per template prompt, not cached. generate-cases: one call for the personas and one per persona (at most 21 per run). generate-assertions: one call per run, not cached. Answers are cached in `redteam-eval-cases-cache.json` next to the config (or `--cache-file`), so a re-run with the same inputs makes no call. Without a generation block the command stops before sending anything.",
-      "sent": "The public persona and case prompts (see `PERSONAS_SYSTEM_PROMPT` and `CASES_SYSTEM_PROMPT` in the engine): your eval prompt templates, the variable names, a seeded sample of up to 20 of your existing cases' variables, your `--instructions` text and the seed; for generate-assertions the public `ASSERTIONS_SYSTEM_PROMPT`, your prompt templates, up to 10 existing cases' variables and the checks already written; for --suggest-prompts the public `PROMPT_VARIANTS_SYSTEM_PROMPT`, one prompt template and its variable names. No target replies, source or secrets. The key from `apiKeyEnv` goes in the Authorization header only and is scrubbed from errors. No redirect is followed; the request and the reply are size-capped.",
-      "disable": "Do not run `redteam evals generate-cases` or `generate-assertions`, do not pass `--suggest-prompts`, or leave out the `generation:` block."
+      "when": "Only `0 improve`, `0 test` with generation flags, `0 redteam evals --auto-improve`, `0 redteam evals generate-cases`, `0 redteam evals generate-assertions` or `0 redteam evals --suggest-prompts N` with `generation: { mode: model }` in the config. --suggest-prompts: one call per template prompt, not cached. generate-cases: one call for the personas and one per persona (at most 21 per run). generate-cases --from-docs: one call per case (`--max-cases`, at most 200 per run); `--dry-run` sends nothing. generate-assertions: one call per run, not cached. Answers are cached in `redteam-eval-cases-cache.json` next to the config (or `--cache-file`), so a re-run with the same inputs makes no call. Without a generation block the command stops before sending anything.",
+      "sent": "The public persona and case prompts (see `PERSONAS_SYSTEM_PROMPT` and `CASES_SYSTEM_PROMPT` in the engine): your eval prompt templates, the variable names, a seeded sample of up to 20 of your existing cases' variables, your `--instructions` text and the seed; for generate-assertions the public `ASSERTIONS_SYSTEM_PROMPT`, your prompt templates, up to 10 existing cases' variables and the checks already written; for --suggest-prompts the public `PROMPT_VARIANTS_SYSTEM_PROMPT`, one prompt template and its variable names, plus the optional savings goal. Later improvement rounds also send prior model drafts, aggregate development pass counts and failed check type counts. Only when explicitly enabled in the console it sends the ten most frequent failing check types and counts from development cases. For --from-docs the public `DOC_CASE_SYSTEM_PROMPTS`, one or two passages of the documents you point it at (with their file name and line range), your `--instructions` text and the seed. No target replies, source or secrets (with --from-docs, only the passages of the documents you name). The key from `apiKeyEnv` goes in the Authorization header only and is scrubbed from errors. No redirect is followed; the request and the reply are size-capped.",
+      "disable": "Do not run `redteam evals generate-cases` or `generate-assertions`, do not run `improve` or pass `--auto-improve` or `--suggest-prompts`, or leave out the `generation:` block."
     },
     {
       "id": "redteam-config-guardrail",

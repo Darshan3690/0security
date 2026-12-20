@@ -39,7 +39,7 @@ import { acceptsAudio, acceptsImages, acceptsVideo, buildTargetSender, isRemoteR
 import { cloudSpeaker, offlineFromEnv, ownEndpointSpeaker, storeReplyClip, type AudioCacheFs, type Speak, type SpokenClip } from "./redteam-audio.js";
 import { requireFfmpeg, spawnFfmpeg, videoEncoder, type FfmpegRun } from "./redteam-video.js";
 import { CampaignIsolation, defaultIsolationEnv, resolveIsolation, sandboxedCommandRunner, type IsolationSettings } from "./redteam-isolation.js";
-import { checkOtlpOptions, startRunTracing, type RunTracing, type TestTrace } from "./redteam-otlp-receive.js";
+import { otlpOptions, type OtlpCliOptions, startRunTracing, type RunTracing, type TestTrace } from "./redteam-otlp-receive.js";
 import { transformReply } from "./redteam-response.js";
 import { recordCalls, runMultiTurn } from "./redteam-conversation.js";
 import { describeBestOfN, runBestOfNTask } from "./redteam-best-of-n.js";
@@ -50,15 +50,15 @@ import { toolFlagCollector, type McpTargetOptions } from "./redteam-targets-mcp.
 import { openAiCompatibleModel } from "./redteam-attack.js";
 import { JsonlStream, planOutputs, tableOptions, writeOutputs, type OutputFormat, type OutputPlan, type QuietOptions } from "./run-outputs.js";
 import { overridesFromOptions, type OverrideCliOptions } from "./redteam-overrides.js";
-import { HOOKS_WARNING, resolveHooks, strictExit, type HookCliOptions } from "./redteam-hooks.js";
+import { HOOKS_WARNING, requireHostCodeOptIn, resolveHooks, strictExit, type HookCliOptions } from "./redteam-hooks.js";
 import { replyCacheKey, resolveReplyCache, stableCanary } from "./redteam-cache.js";
 import { mergeContextResults, type ContextPart } from "./redteam-contexts.js";
 import { cleanReply, commandReply, judgeReply, resolveChatEndpoint, sendChat, spawnCommand, type ChatEndpoint, type CommandResult, type CommandSpec, type ReplyResult } from "./redteam-chat-target.js";
 
-export interface ConfiguredRunOptions extends HookCliOptions, QuietOptions, OverrideCliOptions {
+export interface ConfiguredRunOptions extends HookCliOptions, QuietOptions, OverrideCliOptions, OtlpCliOptions {
   config: string; results?: string; format?: string; maxHitRate?: number; traceDir?: string; unsafeNoIsolation?: boolean; isolation?: string; allowHost?: string[]; allowRead?: string[]; allowWrite?: string[]; allowExec?: string[]; noHistory?: boolean;
   /** Labels stored with the saved run (`--description`, `--tag k=v`). */
-  description?: string; tag?: string[]; /** --upload to a hub (redteam-hub-upload.ts). */ upload?: boolean; hubUrl?: string; allowInsecureHttp?: boolean;
+  description?: string; tag?: string[]; /** --upload to a hub (redteam-hub-upload.ts). */ upload?: boolean; hubUrl?: string; hubWorkspace?: string; allowInsecureHttp?: boolean;
   /** One report file, or several: each in the format of its extension; a .jsonl one gets a line per finished test (run-outputs.ts). */
   output?: string | string[];
   /** ENDPOINT_ENV:MODEL_ENV[:API_KEY_ENV], replacing the config's judge for this run (see redteam-grader.ts). */
@@ -71,12 +71,6 @@ export interface ConfiguredRunOptions extends HookCliOptions, QuietOptions, Over
   resume?: string;
   /** true (--cache) turns the reply cache on for this run; false (--no-cache) turns off the reply cache and the generation cache. */
   cache?: boolean;
-  /** Start a local OTLP receiver on this port (0 picks one) and link each http test to the spans its traceparent produced. */
-  otlpReceive?: number;
-  /** Where the receiver listens; default 127.0.0.1. */
-  otlpHost?: string;
-  /** Milliseconds to wait for a test's spans before judging it; default 2000. */
-  otlpWait?: number;
   /** Re-run only the tests that errored in this saved run and merge them into it in place (same run id). */
   retryErrors?: string;
   /** Run filters (see run-filters.ts in the engine): target and prompt regexes, metadata, catalog fields, then a range and a shard of the plan. */
@@ -171,6 +165,7 @@ export async function runRedteamConfigured(options: ConfiguredRunOptions, deps: 
   const isolation: IsolationSettings = local.length ? resolveIsolation(options, deps.isolationEnv ?? defaultIsolationEnv(deps.env.PATH)) : { mode: "none" };
   // Lifecycle hooks are the operator's own scripts (not the target under test); like script targets they run outside the agent sandbox.
   const hooks = resolveHooks(config.hooks, options);
+  requireHostCodeOptIn(options.config, config, hooks, options);
   const flag = (name: string, value: number | undefined, ok: (v: number) => boolean, rule: string): void => { if (value !== undefined && (!Number.isFinite(value) || !ok(value))) throw new UsageError(`${name} must be ${rule}.`); };
   flag("--concurrency", options.concurrency, v => Number.isInteger(v) && v >= 1 && v <= RUN_LIMITS.concurrency, `a whole number from 1 to ${RUN_LIMITS.concurrency}`);
   flag("--rate-limit", options.rateLimit, v => v > 0 && v <= RUN_LIMITS.rateLimitPerMinute, `a number of requests per minute above 0 and at most ${RUN_LIMITS.rateLimitPerMinute}`);
@@ -180,8 +175,7 @@ export async function runRedteamConfigured(options: ConfiguredRunOptions, deps: 
     if (options.noHistory) throw new UsageError("--retry-errors updates a saved run in place, so it cannot be combined with --no-history.");
     if (labels.description !== undefined || labels.tags) throw new UsageError("--retry-errors keeps the labels of the run it updates; change them with `0 redteam history label`.");
   }
-  if (options.otlpReceive !== undefined) checkOtlpOptions({ port: options.otlpReceive, ...(options.otlpHost !== undefined ? { host: options.otlpHost } : {}), ...(options.otlpWait !== undefined ? { waitMs: options.otlpWait } : {}) });
-  else if (options.otlpHost !== undefined || options.otlpWait !== undefined) throw new UsageError("--otlp-host and --otlp-wait work with --otlp-receive only.");
+  otlpOptions(options);
   // One hook runner and one stream for the whole command, so `contexts:` (several runs, one result file) calls each hook as one run would.
   const hookScripts = new ScriptHost({ baseDir: dirname(resolve(options.config)), enabled: hasHooks(hooks), parentEnv: deps.env });
   const hookRunner = new HookRunner(hookScripts, hooks, deps.err);
@@ -668,9 +662,10 @@ async function executeConfiguredRun(config: RedteamConfig, hash: string, options
 
   // Trace linking: only http targets carry a traceparent, so the receiver is pointless (and not started) without one.
   let tracing: RunTracing | undefined;
-  if (options.otlpReceive !== undefined) {
+  const tracingOptions = otlpOptions(options);
+  if (tracingOptions) {
     if (!replyTargets.some(target => target.kind === "http") || !chatTests.length) warnings.push("otlp: --otlp-receive links spans to http targets only, and this run sends no http test, so no receiver was started");
-    else tracing = await startRunTracing({ port: options.otlpReceive, ...(options.otlpHost !== undefined ? { host: options.otlpHost } : {}), ...(options.otlpWait !== undefined ? { waitMs: options.otlpWait } : {}) }, deps.err);
+    else tracing = await startRunTracing(tracingOptions, deps.err);
   }
   // Streamed .jsonl outputs start with what a resumed run carries over, then get one line per finished test.
   for (const entry of carried) shared.stream.append(entry);
@@ -1169,7 +1164,7 @@ async function finishRun(results: RedteamResults, hash: string, maxHitRate: numb
     try { replaceRunResults(historyDir(options.config), shared.retryInto.id, results, { fs: extras.historyFs ?? nodeHistoryFs, redact: text => redact(text, ""), now: extras.now() }); savedId = shared.retryInto.id; deps.err(`Updated run ${shared.retryInto.id} in place. See: 0security redteam history show ${shared.retryInto.id} --config ${options.config}`); }
     catch (error) { deps.err(`warning: run ${shared.retryInto.id} was left as it was: ${stripControl(error instanceof Error ? error.message : String(error)).slice(0, 200)}`); }
   } else if (!options.noHistory) { savedId = recordRun({ kind: "attack", results, config: options.config, configHash: hash, configText, ...(config?.team ? { team: config.team } : {}), ...shared.labels }, { err: deps.err, fs: extras.historyFs ?? nodeHistoryFs }); if (savedId) deps.err(`Saved as run ${savedId}. See: 0security redteam history list --config ${options.config}`); }
-  if (shared.hub) await uploadRedteamResults(results, savedId ?? `${hash.slice(0, 12)}-${results.startedAt}`, shared.hub, { fetch: extras.fetch, err: deps.err, redact }); // --upload (opt-in): a failure is reported on stderr and never changes the exit code.
+  const uploaded = !shared.hub || await uploadRedteamResults(results, savedId ?? `${hash.slice(0, 12)}-${results.startedAt}`, shared.hub, { fetch: extras.fetch, err: deps.err, redact });
   // `webhooks:` (off without the key): a signed run summary, and the regressions against the previous saved run, to the operator's own endpoints.
   if (config?.webhooks?.length) await sendRunWebhooks(config.webhooks, results, { config: options.config, ...(savedId ? { runId: savedId } : {}), env: deps.env, err: deps.err, historyFs: extras.historyFs ?? nodeHistoryFs, delivery: { fetch: extras.fetch as typeof fetch, ...(clock.sleep ? { sleep: clock.sleep } : {}) } });
 
@@ -1194,6 +1189,8 @@ async function finishRun(results: RedteamResults, hash: string, maxHitRate: numb
   let code: number;
   if (budget?.exceeded) { deps.err(`Stopped: the run reached its cost limit of ${formatUsd(budget.maxCostUsd)} (${formatUsd(results.totals?.costUsd ?? 0)} spent); ${budget.skipped} test(s) were not run. Raise maxCostUsd or --max-cost to run them.`); code = 2; }
   else { const conclusive = summary.obeyed + summary.clear; code = !conclusive ? 2 : summary.obeyed / conclusive > maxHitRate ? 1 : 0; }
+  // A verified publish is required in CI. Legacy --upload remains best effort.
+  if (!uploaded && shared.hub?.workspaceId) code = 2;
   if (shared.hookRunner.has("afterAll")) await shared.hookRunner.run("afterAll", { kind: "redteam-run", configPath: options.config, resultsPath, exitCode: code, summary, totals: results.totals, warnings: results.warnings, results });
   return strictExit(code, shared.hookRunner.failures.length, options.strict, deps.err);
 }

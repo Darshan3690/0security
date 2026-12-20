@@ -53,6 +53,10 @@ export * from "./reproduction.js";
 
 export * from "./finding-display-id.js";
 export * from "./executed-poc.js";
+export * from "./formal-verify.js";
 export * from "./provider-refusal.js";
 export { isDatabaseCorruptionText } from "./database-errors.js";
 export * from "./function-coverage.js";
+export * from "./inventory-model.js";
+
+export * from "./improvement.js";

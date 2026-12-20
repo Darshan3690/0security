@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateRawSync, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
-import { bufferBacking, classifyImport, escapesModelFolder, isTarHeader, linkEscapes, listTar, listZip, modelScanToSarif, Reader, scanKerasConfig, scanModelFile, scanModelPath, scanPickleStream } from "./index.js";
+import { bufferBacking, classifyImport, escapesModelFolder, isTarHeader, linkEscapes, listTar, listZip, modelScanRole, modelScanToSarif, Reader, scanKerasConfig, scanModelFile, scanModelPath, scanPickleStream } from "./index.js";
 
 // ---- pickles, built byte by byte -------------------------------------------------------------------------------
 const bytes = (...parts: Array<string | number[] | Buffer>): Buffer => Buffer.concat(parts.map(part => (typeof part === "string" ? Buffer.from(part, "latin1") : Buffer.from(part))));
@@ -135,6 +135,14 @@ describe("pickle opcode walker", () => {
     expect(scan.pickles).toBe(2);
     expect(scan.stop).toBeUndefined();
     expect(scan.trailing).toMatch(/unknown opcode/);
+  });
+  it("names how many pickles were read before the data it could not parse", () => {
+    // An old torch file: several pickles, then raw tensor storage. The warning must not say only the first was read.
+    const oldTorch = bytes(PROTO(2), "J", le(1, 4), STOP, benignTorch, Buffer.from([0xff, 0xfe, 0xfd, 0xfc]));
+    const result = scanModelFile(file("old.pth", oldTorch));
+    expect(result.warnings).toEqual([expect.stringMatching(/^data after the 2 pickles that were read was not parsed: unknown opcode/)]);
+    const single = scanModelFile(file("one.pkl", bytes(benignTorch, Buffer.from([0xff]))));
+    expect(single.warnings).toEqual([expect.stringMatching(/^data after the first pickle was not parsed/)]);
   });
 });
 
@@ -308,6 +316,16 @@ describe("model files", () => {
       const result = scanModelFile(file("m.pt", zip));
       expect(result.verdict).toBe("not-scanned");
     });
+    it("scans trailing central-directory entries even when EOCD under-reports total entries", () => {
+      const zip = makeZip([{ name: "benign.txt", data: Buffer.from("ok") }, { name: "archive/data.pkl", data: protocol0System }]);
+      const eocd = zip.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+      zip.writeUInt16LE(1, eocd + 8);
+      zip.writeUInt16LE(1, eocd + 10);
+      const result = scanModelFile(file("spoofed-eocd.pt", zip));
+      expect(result.verdict).toBe("dangerous");
+      expect(result.findings[0]).toMatchObject({ qualified: "os.system", member: "archive/data.pkl" });
+      expect(result.warnings.some(w => w.includes("EOCD declares 1 entries"))).toBe(true);
+    });
   });
 
   describe("tar and nested archives", () => {
@@ -356,6 +374,16 @@ describe("model files", () => {
     it("flags a zip symlink that points outside the folder", () => {
       const result = scanModelFile(file("link.zip", makeZipSymlink("model/config.json", "/home/user/.ssh/id_rsa")));
       expect(result.findings[0]).toMatchObject({ kind: "archive-link", risk: "dangerous", qualified: "symbolic link 'model/config.json' -> '/home/user/.ssh/id_rsa'" });
+    });
+    it("scans the extensionless pickles of a legacy PyTorch tar checkpoint", () => {
+      const storages = Buffer.concat([bytes(PROTO(2), "K\x00."), Buffer.alloc(16)]);
+      const tar = makeTar([{ name: "sys_info", data: bytes(PROTO(2), "}q\x00.") }, { name: "pickle", data: protocol4System }, { name: "storages", data: storages }, { name: "tensors", data: bytes(PROTO(2), "K\x00.") }]);
+      const result = scanModelFile(file("legacy.tar", tar));
+      expect(result).toMatchObject({ verdict: "dangerous", format: "tar" });
+      expect(result.findings[0]).toMatchObject({ qualified: "os.system", member: "pickle" });
+      const other = scanModelFile(file("other.tar", makeTar([{ name: "weights/blob", data: protocol4System }, { name: "README", data: Buffer.from("hello") }])));
+      expect(other).toMatchObject({ verdict: "dangerous" });
+      expect(other.findings[0]).toMatchObject({ member: "weights/blob" });
     });
     it("scans a zip inside a tar, and labels the nested member", () => {
       const inner = makeZip([{ name: "archive/data.pkl", data: protocol4System, deflate: true }]);
@@ -641,6 +669,15 @@ describe("Keras", () => {
     expect(far).toMatchObject({ verdict: "not-scanned", complete: false });
     expect(far.summary).toContain("searched");
   });
+  it("an .h5 with more decoy configs than the search keeps is incomplete, not clean", () => {
+    const decoys = Array.from({ length: 16 }, () => '{"class_name":"X"}').join(" ");
+    const unmarked = scanModelFile(file("m.h5", h5(decoys, legacy)));
+    expect(unmarked.complete).toBe(false);
+    expect(unmarked.warnings.some(text => text.includes("stopped after 16 configs"))).toBe(true);
+    const result = scanModelFile(file("m.h5", h5(decoys, " model_config ", legacy)));
+    expect(result.verdict).toBe("dangerous");
+    expect(result.complete).toBe(false);
+  });
   it("an .h5 without the HDF5 signature is not scanned", () => {
     expect(scanModelFile(file("m.h5", bytes("plain text"))).verdict).toBe("not-scanned");
   });
@@ -671,6 +708,14 @@ describe("Keras", () => {
 });
 
 describe("folders and SARIF", () => {
+  it("picks gzip-compressed pickles in folder and remote scans", () => {
+    expect(modelScanRole("model.pkl.gz")).toBe("model");
+    expect(modelScanRole("model.joblib.gz")).toBe("model");
+    expect(modelScanRole("notes.txt.gz")).toBeUndefined();
+    const dir = tmp();
+    writeFileSync(join(dir, "model.pkl.gz"), gzipSync(protocol0System));
+    expect(scanModelPath(dir).files.map(item => `${item.path}:${item.verdict}`)).toEqual(["model.pkl.gz:dangerous"]);
+  });
   const folder = () => {
     const dir = tmp();
     mkdirSync(join(dir, "models/sub"), { recursive: true });
@@ -695,5 +740,23 @@ describe("folders and SARIF", () => {
     expect(sarif.runs[0]!.results[0]).toMatchObject({ ruleId: "0/model-unsafe-deserialization", level: "error" });
     expect(sarif.runs[0]!.results[0]!.locations[0]!.physicalLocation.artifactLocation.uri).toBe("models/bad.pkl");
     expect(sarif.runs[0]!.tool.driver.rules[0]!.id).toBe("0/model-unsafe-deserialization");
+  });
+  it("percent-encodes each path segment of a SARIF artifact URI", () => {
+    const dir = tmp();
+    mkdirSync(join(dir, "my models"));
+    writeFileSync(join(dir, "my models/review #1%.pkl"), protocol0System);
+    type Sarif = { runs: Array<{ results: Array<{ locations: Array<{ physicalLocation: { artifactLocation: { uri: string } } }> }> }> };
+    const uriOf = (sarif: object) => (sarif as Sarif).runs[0]!.results[0]!.locations[0]!.physicalLocation.artifactLocation.uri;
+    const files = scanModelPath(dir).files;
+    // A space, "#" and "%" in a name would otherwise be read as a broken path, a fragment and an escape.
+    expect(uriOf(modelScanToSarif(files, { toolVersion: "1.2.3" }))).toBe("my%20models/review%20%231%25.pkl");
+    expect(new URL(uriOf(modelScanToSarif(files, { toolVersion: "1.2.3" })), "file:///repo/").pathname).toBe("/repo/my%20models/review%20%231%25.pkl");
+    // Windows separators and a drive letter keep their form.
+    expect(uriOf(modelScanToSarif(files, { toolVersion: "1.2.3", uri: () => "C:\\scan\\my models\\a.pkl" }))).toBe("C:/scan/my%20models/a.pkl");
+    // A remote label keeps its scheme, "@revision" and ":tag"; the file name appended to it is encoded like a local one.
+    expect(uriOf(modelScanToSarif(files, { toolVersion: "1.2.3", uri: () => "hf://owner/name/model.pkl" }))).toBe("hf://owner/name/model.pkl");
+    expect(uriOf(modelScanToSarif(files, { toolVersion: "1.2.3", uri: () => "hf://owner/name@main/review #1%.pkl" }))).toBe("hf://owner/name@main/review%20%231%25.pkl");
+    expect(new URL(uriOf(modelScanToSarif(files, { toolVersion: "1.2.3", uri: () => "hf://owner/name@main/review #1%.pkl" }))).hash).toBe("");
+    expect(uriOf(modelScanToSarif(files, { toolVersion: "1.2.3", uri: () => "oci://registry.example:5000/repo:v1/model.pkl" }))).toBe("oci://registry.example:5000/repo:v1/model.pkl");
   });
 });

@@ -114,7 +114,7 @@ vi.mock("../../web/team-setup.js", async importOriginal => {
         finally { setupHttp.pending = false; }
         return { ...session, workspace: config.workspace };
       }
-      members(req: import("node:http").IncomingMessage) { const auth = this.options.currentAuth(); if (!auth.resolveSession(req)) throw new TeamAuthError("Sign in to this workspace."); return { users: auth.members() }; }
+      async members(req: import("node:http").IncomingMessage) { const auth = this.options.currentAuth(); if (!await auth.resolveSession(req)) throw new TeamAuthError("Sign in to this workspace."); return { users: auth.members() }; }
     },
   };
 });
@@ -330,7 +330,7 @@ const dbState: {
 
 const resetOsecDatabaseMock = vi.fn();
 
-vi.mock("@0/engine/storage", () => {
+vi.mock("@0/engine/storage", async () => {
   // The web workflow service owns a separate definition/history store.
   // Keep that boundary mocked too, rather than opening SQLite in HTTP tests.
   class FakeLearningStore {
@@ -446,7 +446,21 @@ vi.mock("@0/engine/storage", () => {
     async sourceOfScan() { return undefined; }
     async sourceOfFinding() { return undefined; }
   }
+  const actualStorage = await vi.importActual<typeof import("@0/engine/storage")>("@0/engine/storage");
   return {
+    // Sessions stay real: the team sign-in code keeps them in this in-memory store.
+    MemorySessionStore: actualStorage.MemorySessionStore,
+    MemoryAuthStateStore: actualStorage.MemoryAuthStateStore,
+    MemoryCounterStore: actualStorage.MemoryCounterStore,
+    // The findings-key, collaboration and webhook-secret stores are plain files under a temp dir; keep them real.
+    FINDINGS_KEY_SCOPES: actualStorage.FINDINGS_KEY_SCOPES,
+    FindingsAccessError: actualStorage.FindingsAccessError,
+    hashFindingsKey: actualStorage.hashFindingsKey,
+    redactFindingsKey: actualStorage.redactFindingsKey,
+    FileFindingsAccessKeyStore: actualStorage.FileFindingsAccessKeyStore,
+    FileWebhookSecretBackend: actualStorage.FileWebhookSecretBackend,
+    FileCollaborationRoomStore: actualStorage.FileCollaborationRoomStore,
+    CollaborationStoreError: actualStorage.CollaborationStoreError,
     FindingsService: FakeFindingsService,
     findingStatuses: ["discovered", "verified", "confirmed", "scored", "reported", "fixed", "false-positive"],
     osecDB: FakeOsecDB,
@@ -910,7 +924,7 @@ describe("dashboard — web console API", () => {
       resume.mockClear();
 
       const enabled = vi.spyOn(TeamAuth.prototype, "enabled", "get").mockReturnValue(true);
-      const member = vi.spyOn(TeamAuth.prototype, "resolveSession").mockReturnValue({ userId: "editor", role: "editor", displayName: "Editor" } as never);
+      const member = vi.spyOn(TeamAuth.prototype, "resolveSession").mockResolvedValue({ userId: "editor", role: "editor", displayName: "Editor" } as never);
       try {
         const editor = await invokeHandler(request());
         expect(editor.statusCode).toBe(403);
@@ -998,7 +1012,7 @@ describe("dashboard — web console API", () => {
       expect((await invokeHandler(makeRequest({method:"POST",url,body:{}}))).statusCode).toBe(403);
       expect((await invokeHandler(makeRequest({method:"POST",url,headers,body:{id:"replace-existing"}}))).statusCode).toBe(400);
       const enabled=vi.spyOn(TeamAuth.prototype,"enabled","get").mockReturnValue(true);
-      const member=vi.spyOn(TeamAuth.prototype,"resolveSession").mockReturnValue({userId:"viewer",role:"viewer",displayName:"Viewer"} as never);
+      const member=vi.spyOn(TeamAuth.prototype,"resolveSession").mockResolvedValue({userId:"viewer",role:"viewer",displayName:"Viewer"} as never);
       try { expect((await invokeHandler(makeRequest({method:"POST",url,headers,body:{}}))).statusCode).toBe(403); }
       finally {member.mockRestore();enabled.mockRestore();}
       expect(saveAs).not.toHaveBeenCalled();
@@ -1027,7 +1041,7 @@ describe("dashboard — web console API", () => {
       }
       expect(stop).not.toHaveBeenCalled();
       const enabled = vi.spyOn(TeamAuth.prototype, "enabled", "get").mockReturnValue(true);
-      const member = vi.spyOn(TeamAuth.prototype, "resolveSession").mockReturnValue({ userId: "viewer", role: "viewer", displayName: "Viewer" } as never);
+      const member = vi.spyOn(TeamAuth.prototype, "resolveSession").mockResolvedValue({ userId: "viewer", role: "viewer", displayName: "Viewer" } as never);
       try {
         expect((await invokeHandler(makeRequest({ method: "POST", url, headers, body: {} }))).statusCode).toBe(403);
         expect(stop).not.toHaveBeenCalled();

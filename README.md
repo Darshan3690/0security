@@ -7,7 +7,7 @@
   </a>
 </p>
 
-<h1 align="center">Open-source AI security agents</h1>
+<h1 align="center">Safer code and better AI with every change</h1>
 
 <p align="center">
   <sub>By the Swiss Applied AI &amp; Cybersecurity Research Lab</sub>
@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  0security is open-source software to deploy persistent AI security agents that find and fix security risks across any tech stack, work with any model, and run anywhere.
+  Open-source testing, prompt optimization and security for code, AI applications and agents.<br>Give developers and coding agents a way to verify changes before they merge.
 </p>
 
 <p align="center">
@@ -39,6 +39,111 @@
   <img src="docs/assets/readme-cli-demo.gif" alt="Terminal recording: 0security scans a small vulnerable Express app, lists three findings, then fixes the SQL injection on a branch and runs the tests" width="100%">
 </p>
 
+## Choose a workspace
+
+Run `0security` and use the switcher at the top left. Each workspace opens its own tools and reports.
+
+| Workspace | What you can test |
+| --- | --- |
+| **AppSec** | [Review code changes](https://docs.0.security/findings/) from developers and coding agents. Inspect evidence, propose fixes on a branch and run your project’s tests. |
+| **AI Testing** | [Compare prompts and models](https://docs.0.security/prompt-evals/) on the same cases. See which answers got worse, track cost and latency when available, and [generate prompt variants](https://docs.0.security/prompt-evals/#suggesting-prompt-variants-with-your-own-model) with your model. |
+| **AI Security** | [Red team a model, app or agent](https://docs.0.security/ai-security/#red-team-from-a-config-file). [Inspect model files](https://docs.0.security/ai-security/#check-model-files) before loading them and [review agent permissions](https://docs.0.security/ai-security/#check-agent-configuration). |
+
+## Quick start
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/0sec-labs/0security/main/install.sh | bash
+```
+
+The installer adds `0security` and its short alias `0`. [Windows, Docker and source installs](https://docs.0.security/)
+
+[Auto-improve a prompt](#auto-improve-a-prompt) · [Test AI behavior without an API key](#test-ai-behavior) · [Compare prompts in the console](#compare-prompts-in-the-console)
+
+### Use the CLI
+
+```bash
+0security scan ./your-repo   # Review code in the terminal
+0security                    # Open the web console
+```
+
+Without a model, the local scanner reports unverified leads. For model review, connect a provider or use an existing Codex login.
+
+```bash
+0security models connect
+```
+
+You can also set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. [Model setup](https://docs.0.security/models/) · [CLI reference](https://docs.0.security/commands/)
+
+To add checks to every pull request, run the following command in your repository. It opens a setup PR on GitHub.
+
+```bash
+0security ci init --pr
+```
+
+Only scan code you own or are authorized to test.
+
+### Test and improve an AI application
+
+With the [current source build](https://docs.0.security/ai-testing/) and an `evaluation.yaml` in your project, run the following commands.
+
+```bash
+0 test                           # Measure the current prompt
+0 improve --variants 2 --rounds 2 # Try up to four alternatives
+0 compare previous latest        # Inspect changes across saved runs
+```
+
+The second round uses earlier drafts and development scores to guide the next attempt. Your generation model gets no ticket text or replies from those tests. Review the recommendation, then test your chosen prompt under the same ID to compare it against the original.
+
+### Auto-improve a prompt
+
+> Improve support ticket routing. Return exactly one queue name and check for regressions.
+
+The original prompt returned answers like `**Queue Name:** Access`. Our application expected `access`. We used GPT-6 Luna to rewrite the prompt and Gemma 4 E4B to route 36 synthetic tickets.
+
+| Prompt | Exact matches |
+| --- | ---: |
+| Original | 0/36 |
+| First round, best of two | 28/36 |
+| Second round, best of two | 36/36 |
+
+On 12 separate tickets, `0 compare` found **12 fixes and no regressions**. The winning prompt used 961 tokens, up from 883. To require a cost reduction as well, add `--min-savings 30` and supply target pricing. Missing prices make the savings decision inconclusive.
+
+[Inspect every draft and reply, or reproduce the two-model run](examples/support-routing/live/README.md#two-rounds-with-separate-models).
+
+### Test AI behavior
+
+A support assistant routes a password reset to `billing`. The queue exists, so a format check passes. A test for the **right queue** catches the mistake.
+
+Try the [support routing suite](examples/support-routing/README.md) from a checkout of this repo. It grades saved replies without a model or API key.
+
+```bash
+cd examples/support-routing
+0 test \
+  --prompt prompts/candidate.txt --model-outputs replies/candidate.json --no-history
+```
+
+Both candidate replies pass. [Compare the baseline](examples/support-routing/README.md#compare-both-prompts) to see the failed case. Change the [prompts](examples/support-routing/prompts/), [cases](examples/support-routing/cases/tickets.yaml) or [checks](examples/support-routing/checks/routing.yaml) independently. Record fresh replies after changing a prompt.
+
+Need a check specific to your product? [Write a verifier in Python or JavaScript](examples/custom-verifiers/README.md). The example grades the same saved replies in both languages and shows how a 100% pass rate can hide a missing label.
+
+For a live app, [configure a target](https://docs.0.security/prompt-evals/) and run `0 test` from the directory containing `evaluation.yaml`.
+
+### Compare prompts in the console
+
+Run `0security` and select **AI Testing → Evaluations → View example**. Edit a response or select **Changed verdicts only** to see which cases improved or regressed. The example runs without an API key.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/evaluations-dark.png">
+    <img src="docs/assets/readme/evaluations-light.png" alt="Support ticket evaluation. The candidate passes three cases instead of two, but now misroutes password resets." width="900">
+  </picture>
+  <br>
+  <sub>The new prompt scores higher. It also misroutes password reset requests. See both before you ship.</sub>
+</p>
+
+<details>
+<summary>Watch a code review in the console</summary>
+
 <p align="center">
   <a href="docs/assets/readme-ui-demo.mp4">
     <picture>
@@ -47,40 +152,18 @@
   </a>
 </p>
 
-## Quick start
+</details>
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/0sec-labs/0security/main/install.sh | bash
-```
+## Before you ship
 
-Connect a model, either way:
+- [Audit dependencies](https://docs.0.security/dependency-audit/) for advisories and license issues. Generate a CycloneDX software inventory without a model key.
+- Check [post-quantum readiness](packages/foxguard/README.md#security-modes) with the separate Foxguard CLI and review the inventory in the console.
 
-```bash
-export ANTHROPIC_API_KEY="your-api-key"   # or OPENAI_API_KEY, or another provider's key
-0security models connect                  # lists providers; or run 0security and use Settings → Models
-```
+- Add [code review](https://docs.0.security/ci/) and [AI regression checks](https://docs.0.security/redteam-ci/) to pull requests.
+- Run evaluations from [Python and pytest](https://docs.0.security/python/) or [TypeScript and Node.js](https://docs.0.security/programmatic-api/). Use [Vitest, Jest or Chai](https://docs.0.security/test-matchers/) in existing test suites. Grade [recorded production traces](https://docs.0.security/production-traces/) with the same assertions.
+- Bundle [release evidence](https://docs.0.security/cra-evidence/) for offline verification. [Enterprise](enterprise/README.md) adds signing, shared findings and custom roles.
 
-Signed in to ChatGPT through the Codex CLI? `codex login` works too ([models](https://docs.0.security/models/)). With no model connected, `scan` returns the free pattern-scanner leads, marked as not verified, and tells you how to connect one.
-
-Then pick one:
-
-```bash
-0security scan ./your-repo   # scan from the terminal
-0security                    # open the web console in your browser
-0security ci init --pr       # scan every pull request: opens a setup PR on GitHub
-```
-
-The installer adds the command as `0security` and as the short alias `0`. Windows, Docker and source installs, and other CI systems, are in the [docs](https://docs.0.security/). Only scan code you own or are authorized to test.
-
-## What it does
-
-- **Reviews code.** A fast scanner pass, then a model reads the code. Large repositories are reviewed in resumable batches.
-- **Checks AI apps and agents.** LLM apps, MCP servers, model files, AI coding tool configuration and live model endpoints. See [AI security](https://docs.0.security/ai-security/).
-- **Audits dependencies.** Generate an SBOM, then check it for advisories, malicious packages and license problems. See [Dependency audit](https://docs.0.security/dependency-audit/).
-- **Fixes findings as pull requests.** One branch and PR per finding, with your tests run first. It never pushes to your base branch.
-- **Runs in CI and for teams.** GitHub Action and templates for GitLab, Bitbucket, Jenkins and Azure Pipelines, plus a server mode with OIDC and an enterprise license for SAML, SCIM and audit logs.
-
-See [everything 0 can do](https://docs.0.security/features/), the [command reference](https://docs.0.security/commands/) and [models](https://docs.0.security/models/).
+See [self-hosting](https://docs.0.security/self-hosting/), the [feature guide](https://docs.0.security/features/) and [command reference](https://docs.0.security/commands/).
 
 [0verse](packages/0verse/README.md) is the research-stage analysis engine for compiled programs with no source. It is a separate install.
 

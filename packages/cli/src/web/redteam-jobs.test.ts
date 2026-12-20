@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { errorStatusCode, json } from "./dashboard-http.js";
-import { cleanLine, configKind, jobStatus, JOB_LIMITS, RedteamJobs, type JobProcess, type JobSpawner, type JobView } from "./redteam-jobs.js";
+import { cleanLine, configKind, configPulls, jobStatus, JOB_LIMITS, RedteamJobs, type JobProcess, type JobSpawner, type JobView } from "./redteam-jobs.js";
 import { handleRedteamJobsRequest, type RedteamJobsContext } from "./redteam-jobs-routes.js";
 import { handleRedteamRequest } from "./redteam-routes.js";
 
@@ -80,6 +80,10 @@ describe("job status and output", () => {
   it("offers evals only for a config with a top-level evals block", () => {
     expect(configKind("version: 1\nevals:\n  x: 1\n")).toBe("evals");
     expect(configKind("version: 1\ntargets:\n  - evals: no\n")).toBe("run");
+    expect(configPulls("tracing:\n  pull:\n    kind: tempo\n    url: http://127.0.0.1:3200\n")).toBe(true);
+    expect(configPulls("tracing:\n  score:\n    sampleRate: 1\n")).toBe(false);
+    expect(configPulls("targets:\n  - pull: x\n")).toBe(false);
+    expect(configPulls("tracing: [\n")).toBe(false);
   });
 });
 
@@ -87,7 +91,7 @@ describe("job table", () => {
   let root: string;
   beforeEach(() => { root = project(); });
   afterEach(() => { vi.useRealTimers(); });
-  const start = (jobs: RedteamJobs, config = "redteam.yaml", kind: "run" | "evals" = "run", unsafeNoIsolation = false) =>
+  const start = (jobs: RedteamJobs, config = "redteam.yaml", kind: "run" | "evals" | "traces" = "run", unsafeNoIsolation = false) =>
     jobs.start({ root, configPath: join(root, config), runsDir: join(root, config, "..", ".redteam", "runs"), kind, unsafeNoIsolation });
 
   it("runs the CLI itself with a fixed argv in the config's folder", async () => {
@@ -99,6 +103,13 @@ describe("job table", () => {
     expect(fake.started[0]!.env).toMatchObject({ PATH: "/bin", NO_COLOR: "1" });
     start(jobs);
     expect(fake.started[1]!.args).toEqual(["/cli/0.js", "redteam", "run", "--config", "redteam.yaml"]);
+  });
+
+  it("runs production trace scoring from the trace store, without an isolation flag", () => {
+    const fake = fakeSpawner();
+    const jobs = new RedteamJobs({ spawn: fake.spawn, launch: () => ({ command: "/bin/node", prefix: ["/cli/0.js"] }), env: { PATH: "/bin" } });
+    start(jobs, "redteam.yaml", "traces", true);
+    expect(fake.started[0]!.args).toEqual(["/cli/0.js", "redteam", "traces", "score", "--config", "redteam.yaml", "--pull"]);
   });
 
   it("finds the saved run from the output, else from the new run file", async () => {
@@ -201,6 +212,20 @@ describe("saved job table", () => {
   beforeEach(() => { root = project(); file = join(root, ".redteam", "jobs.json"); });
   const start = (jobs: RedteamJobs, config = "redteam.yaml") => jobs.start({ root, configPath: join(root, config), runsDir: join(root, ".redteam", "runs"), kind: "run", unsafeNoIsolation: false });
 
+  it("keeps an evaluation suggestion count after restart and rejects invalid direct requests", async () => {
+    const fake = fakeSpawner();
+    const jobs = new RedteamJobs({ spawn: fake.spawn });
+    jobs.persist(file);
+    const input = { root, configPath: join(root, "evals", "redteam.yaml"), runsDir: join(root, "evals", ".redteam", "runs"), unsafeNoIsolation: false, suggestPrompts: 1 };
+    expect(() => jobs.start({ ...input, kind: "run" })).toThrow(/suggestPrompts/);
+    expect(() => jobs.start({ ...input, kind: "evals", suggestPrompts: 11 })).toThrow(/suggestPrompts/);
+    const job = jobs.start({ ...input, kind: "evals" });
+    await fake.started[0]!.process.close(0);
+    const after = new RedteamJobs({ spawn: fake.spawn });
+    after.persist(file);
+    expect(after.get(job.id)).toMatchObject({ kind: "evals", suggestPrompts: 1 });
+  });
+
   it("saves jobs to jobs.json (0600) and loads them after a restart, a running one as an error", async () => {
     const fake = fakeSpawner();
     const jobs = new RedteamJobs({ spawn: fake.spawn });
@@ -272,6 +297,44 @@ describe("jobs routes", () => {
   afterEach(async () => { await handle.close(); });
   const post = (path: string, body?: unknown) => fetch(`${handle.base}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
 
+  it("opts into development counts from an authorized eval without sending holdout data", async () => {
+    const id = "20261202T000000Z-0000000b";
+    const dir = join(root, "evals", ".redteam", "runs");
+    mkdirSync(dir, { recursive: true });
+    const body = { kind: "evals", config: "evals/redteam.yaml", suggestFromRun: id, suggestPrompts: 1 };
+    expect((await post("/api/redteam/jobs", body)).status).toBe(404);
+    const source = {
+      schema: "0.redteam.run.v1", id, kind: "eval", createdAt: new Date().toISOString(), configFile: "redteam.yaml",
+      results: { schema: "0.redteam.eval.v1", cells: ["a", "b"].map((name, i) => ({
+        case: name, target: "bot", prompt: "p", status: "fail", reply: "private",
+        assertions: [{ type: i ? "equals" : "contains", status: "fail", detail: "secret" }, { type: "untrusted", status: "fail" }],
+      })) },
+    };
+    const file = join(dir, id + ".json");
+    writeFileSync(file, JSON.stringify({ ...source, team: "another" }));
+    expect((await post("/api/redteam/jobs", body)).status).toBe(404);
+    writeFileSync(file, JSON.stringify(source));
+    expect((await post("/api/redteam/jobs", { ...body, suggestPrompts: undefined })).status).toBe(400);
+    expect((await post("/api/redteam/jobs", body)).status).toBe(202);
+    expect(fake.started[0]!.env.ZERO_EVAL_CHECK_COUNTS).toBe('[["equals",1]]');
+    expect(fake.started[0]!.args.join(" ")).not.toContain("private");
+    await fake.started[0]!.process.close(0);
+  });
+
+  it("accepts only bounded integer suggestions on evals jobs", async () => {
+    const config = "evals/redteam.yaml";
+    for (const suggestPrompts of [null, 0, -1, 1.5, 11, "2", true, [1], {}]) {
+      expect((await post("/api/redteam/jobs", { kind: "evals", config, suggestPrompts })).status).toBe(400);
+    }
+    expect((await post("/api/redteam/jobs", { kind: "run", suggestPrompts: 2 })).status).toBe(400);
+    expect(fake.started).toHaveLength(0);
+    const response = await post("/api/redteam/jobs", { kind: "evals", config, suggestPrompts: 10 });
+    expect(response.status).toBe(202);
+    expect(await response.json()).toMatchObject({ kind: "evals", suggestPrompts: 10 });
+    expect(fake.started[0]!.args.slice(-2)).toEqual(["--suggest-prompts", "10"]);
+    await fake.started[0]!.process.close(0);
+  });
+
   it("starts a job, refuses a second on the same config and a third overall", async () => {
     const first = await post("/api/redteam/jobs", { kind: "run" });
     expect(first.status).toBe(202);
@@ -302,6 +365,20 @@ describe("jobs routes", () => {
       expect(response.status, JSON.stringify(body)).toBe(400);
     }
     expect(fake.started).toHaveLength(0);
+  });
+
+  it("starts a traces job only for a config that pulls production traces", async () => {
+    writeFileSync(join(root, "traces.yaml"), "judge: deterministic\ntracing:\n  score:\n    sampleRate: 1\n");
+    const refused = await post("/api/redteam/jobs", { kind: "traces", config: "traces.yaml" });
+    expect(refused.status).toBe(400);
+    expect((await refused.json() as { error: string }).error).toContain("tracing.pull");
+    expect((await (await fetch(`${handle.base}/api/redteam/jobs?config=traces.yaml`)).json() as { config: { pull: boolean } }).config.pull).toBe(false);
+    writeFileSync(join(root, "pulls.yaml"), "judge: deterministic\ntracing:\n  pull:\n    kind: tempo\n    url: http://127.0.0.1:3200\n");
+    expect((await (await fetch(`${handle.base}/api/redteam/jobs?config=pulls.yaml`)).json() as { config: { pull: boolean } }).config.pull).toBe(true);
+    const started = await post("/api/redteam/jobs", { kind: "traces", config: "pulls.yaml" });
+    expect(started.status).toBe(202);
+    expect(fake.started[0]!.args.slice(-5)).toEqual(["traces", "score", "--config", "pulls.yaml", "--pull"]);
+    await fake.started[0]!.process.close(0);
   });
 
   it("only passes the unsafe flag when it is exactly true", async () => {

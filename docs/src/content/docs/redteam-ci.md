@@ -1,13 +1,13 @@
 ---
-title: Red-team CI gate
-description: Gate a pipeline on prompt evals and an agent red-team run in five minutes, with a threshold, a regression check against the last run and JUnit output. Templates for GitHub Actions, GitLab CI, Bitbucket Pipelines, Jenkins, Azure Pipelines, CircleCI, Travis CI and AWS CodeBuild. Offline, with ZERO_OFFLINE set.
+title: CI gates for evaluations and security assessments
+description: Compare test results with a baseline, fail builds on regressions and publish JUnit reports.
 ---
 
-This page gets a pipeline from nothing to a gate that fails on a bad prompt change or an agent that obeys an injected instruction. It uses [`redteam evals`](/prompt-evals/) for chat, http and command targets and [`redteam run --config`](/ai-security/#red-team-from-a-config-file) for agents. Both are free and need no account.
+Use [evaluations](/prompt-evals/) to catch changes in answer quality. Add [security assessments](/ai-security/) when you also need to check agent behavior. The templates below run both checks and publish their results separately.
 
-**Offline.** The templates set `ZERO_OFFLINE=1`, so nothing contacts a 0security service. The commands talk only to the endpoints your `redteam.yaml` names through your own environment variables (one request per eval cell, and one judge request per `llm-rubric` assertion if you opt into a model judge). Without `ZERO_OFFLINE`, `redteam run --config` asks 0security Cloud for extra scenarios for agent targets with kits, unless the config sets `remote: false` or a generation model of your own (see [Data flow](/data-flow/#hosted-generation-on-by-default)).
+**Network access.** Live tests contact the targets and judges you configure. Set `ZERO_OFFLINE=1` to disable [hosted scenario generation](/data-flow/#hosted-generation-on-by-default). Check the environment settings in your chosen template before running it.
 
-Agent and command targets run in the OS sandbox where the runner has one (bubblewrap on Linux); otherwise pass `--unsafe-no-isolation` on a disposable runner, or run the job in a container. See [Agent isolation and what a pass means](/redteam-isolation/) for what the sandbox blocks and what a clear result does not prove.
+**Runner isolation.** Agent and command targets can execute code. Check [what the sandbox blocks](/redteam-isolation/) before enabling them. Use a disposable, isolated runner for templates that disable the sandbox.
 
 ## What the exit code means
 
@@ -75,6 +75,12 @@ Exit `2` fails the job, and the templates say why instead of leaving a bare exit
 
 SARIF stays as it is for `redteam run` and `eval run`. A saved run is also exportable as JUnit or CSV from [`redteam serve`](/redteam-ui/).
 
+### Detailed evaluation XML
+
+Run `0security redteam evals --config redteam.yaml -o results.eval.xml` for detailed XML. To also produce a JUnit report, use `-o ci.xml results.eval.xml`. The detailed report uses an `evaluation` root with version `1`. It includes target summaries, named and derived metrics, rendered inputs and replies, assertion details, attempts, usage and timing when available. Missing values are omitted.
+
+Keep the detailed report private. Inputs, replies and assertion reasons may contain sensitive data. The export omits configuration files, local configuration paths and run warnings.
+
 ### Several files at once, streaming and quiet logs
 
 `redteam run` and `redteam evals` take several files after `-o`, each written in the format its extension names:
@@ -92,6 +98,7 @@ SARIF stays as it is for `redteam run` and `eval run`. A saved run is also expor
 | `.html` | Self-contained HTML (`redteam run --config` and `redteam evals`) |
 | `.csv` | CSV |
 | `.xml` | JUnit XML |
+| `.eval.xml` | Detailed XML for `redteam evals` only |
 | `.md` | Markdown |
 | `.sarif` | SARIF (`redteam run`) |
 | `.txt` | The text report |
@@ -894,6 +901,24 @@ phases:
         [ "$code" -eq 0 ] || exit "$code"
         exit "$cmp"
         ) || echo "$?" > redteam-agent.exit
+      - |
+        # Optional. Supply PR metadata from a trusted build trigger only.
+        if [[ "$PUBLISH_EVAL_SUMMARY" == true && -n "$PR_ID" ]]; then
+          if [[ "$PR_ID" =~ ^[0-9]+$ && "$PR_REPOSITORY" =~ ^[[:alnum:]_][[:alnum:]_.-]*$ &&
+                "$PR_BASE" =~ ^[0-9a-f]{40}$ && "$CODEBUILD_RESOLVED_SOURCE_VERSION" =~ ^[0-9a-f]{40}$ ]]; then
+            verdict=passed
+            if [[ -f redteam-evals.exit ]]; then
+              verdict=inconclusive
+              if [[ $(<redteam-evals.exit) == 1 ]]; then verdict=failed; fi
+            fi
+            aws codecommit post-comment-for-pull-request --pull-request-id "$PR_ID" --repository-name "$PR_REPOSITORY" \
+              --before-commit-id "$PR_BASE" --after-commit-id "$CODEBUILD_RESOLVED_SOURCE_VERSION" \
+              --content "Evaluation gate: $verdict. See the CodeBuild test report." >/dev/null 2>&1 ||
+              echo "Could not publish the evaluation summary. Check CodeCommit permissions."
+          else
+            echo "Skipped evaluation summary. Check pull request metadata."
+          fi
+        fi
       - for gate in evals agent; do [ ! -f "redteam-$gate.exit" ] || exit "$(cat "redteam-$gate.exit")"; done
   post_build:
     commands:
@@ -921,6 +946,8 @@ cache:
   paths:
     - .redteam/runs/**/*
 ```
+
+**Optional pull request summary.** For a trusted CodeCommit build, grant `codecommit:PostCommentForPullRequest` only on the intended repository. Set `PUBLISH_EVAL_SUMMARY=true` and pass `PR_ID`, `PR_REPOSITORY` and the destination commit SHA `PR_BASE` from the trigger. Build the exact source revision. Each enabled build posts only the evaluation gate verdict. Publishing errors leave both gates unchanged. Keep write access away from builds that run untrusted code.
 
 Map the endpoint variables from Secrets Manager (or `parameter-store`) in `env:`; the project's service role needs read access to them. CodeBuild creates the `redteam-evals` and `redteam-agent` report groups on the first build. Set the project's cache to Amazon S3 so `.redteam/runs` survives between builds; with a local cache the history is often empty and each run is the baseline.
 

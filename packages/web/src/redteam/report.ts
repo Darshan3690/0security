@@ -215,16 +215,23 @@ export const snippet = (text: string, max = 80): string => { const flat = text.r
  * keeps line breaks and shows every line instead of two, `markdown` renders it (no raw HTML, remote images only on click),
  * `prettyJson` indents output that is JSON, and the three switches add tokens, latency and cost under the output.
  */
-export interface CellSettings { truncate: number; wrap: boolean; markdown: boolean; prettyJson: boolean; tokens: boolean; latency: boolean; cost: boolean }
-export const DEFAULT_CELL_SETTINGS: CellSettings = { truncate: 90, wrap: false, markdown: false, prettyJson: false, tokens: false, latency: false, cost: false };
+export interface CellSettings { zoom: number; thumbnail: number; truncate: number; wrap: boolean; markdown: boolean; prettyJson: boolean; tokens: boolean; latency: boolean; cost: boolean }
+export const DEFAULT_CELL_SETTINGS: CellSettings = { zoom: 100, thumbnail: 256, truncate: 90, wrap: false, markdown: false, prettyJson: false, tokens: false, latency: false, cost: false };
+export const DISPLAY_RANGES = {
+  zoom: { label: "Matrix zoom", unit: "%", min: 50, max: 200, step: 10 },
+  thumbnail: { label: "Thumbnail size", unit: "px", min: 64, max: 512, step: 32 },
+} as const;
 export const TRUNCATE_LIMITS = { min: 20, max: 5000 } as const;
 
 /** Stored settings, checked field by field: anything missing or of the wrong type falls back to the default. */
 export function readCellSettings(value: unknown): CellSettings {
   const raw = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const flag = (name: keyof CellSettings) => (typeof raw[name] === "boolean" ? raw[name] as boolean : DEFAULT_CELL_SETTINGS[name] as boolean);
-  const truncate = typeof raw["truncate"] === "number" && Number.isFinite(raw["truncate"]) ? Math.round(Math.min(TRUNCATE_LIMITS.max, Math.max(TRUNCATE_LIMITS.min, raw["truncate"]))) : DEFAULT_CELL_SETTINGS.truncate;
-  return { truncate, wrap: flag("wrap"), markdown: flag("markdown"), prettyJson: flag("prettyJson"), tokens: flag("tokens"), latency: flag("latency"), cost: flag("cost") };
+  const bounded = (key: "zoom" | "thumbnail" | "truncate", { min, max }: { min: number; max: number }) => {
+    const input = raw[key];
+    return typeof input === "number" && Number.isFinite(input) ? Math.round(Math.min(max, Math.max(min, input))) : DEFAULT_CELL_SETTINGS[key];
+  };
+  return { zoom: bounded("zoom", DISPLAY_RANGES.zoom), thumbnail: bounded("thumbnail", DISPLAY_RANGES.thumbnail), truncate: bounded("truncate", TRUNCATE_LIMITS), wrap: flag("wrap"), markdown: flag("markdown"), prettyJson: flag("prettyJson"), tokens: flag("tokens"), latency: flag("latency"), cost: flag("cost") };
 }
 
 /** JSON text (an object or array) indented by two spaces; anything else is returned as it is. */
@@ -409,6 +416,18 @@ export function filterChips(rows: readonly Row[], kind: RunKind, assertions: Ass
 }
 
 /**
+ * The chips with counts for the target in view (`target` "" = every target): a chip the target has no results for is left out unless it
+ * is selected, so it can still be cleared. The matrix shows one target at a time, so its chips count that target's cells only.
+ */
+export function chipsForTarget(rows: readonly Row[], kind: RunKind, assertions: AssertionsByKey, target: string, selected: ReadonlySet<string> = new Set()): Chip[] {
+  if (!target) return filterChips(rows, kind, assertions);
+  const scoped = filterChips(rows.filter(row => row.target === target), kind, assertions);
+  const shown = new Set(scoped.map(chip => chip.id));
+  const kept = filterChips(rows, kind, assertions).filter(chip => selected.has(chip.id) && !shown.has(chip.id)).map(chip => ({ ...chip, total: 0, failed: 0 }));
+  return [...scoped, ...kept];
+}
+
+/**
  * Keeps the rows that match the selected chips: any chip within a group, every group with a selection. An assertion chip with
  * failures keeps the cells where that assertion failed; one without keeps the cells that have it.
  */
@@ -425,7 +444,7 @@ export function chipFilter(rows: readonly Row[], chips: readonly Chip[], selecte
 export interface ScoreBin { from: number; to: number; count: number; failed: number }
 /** Distribution of the eval score (0-1) in equal bins; null when no row has a score. */
 export function scoreHistogram(rows: readonly Row[], bins = 10): { bins: ScoreBin[]; n: number } | null {
-  const scored = rows.filter((row): row is Row & { score: number } => typeof row.score === "number");
+  const scored = rows.filter((row): row is Row & { score: number } => Number.isFinite(row.score));
   if (!scored.length) return null;
   const out = Array.from({ length: bins }, (_, i) => ({ from: i / bins, to: (i + 1) / bins, count: 0, failed: 0 }));
   for (const row of scored) { const bin = out[Math.min(bins - 1, Math.max(0, Math.floor(row.score * bins)))]!; bin.count++; if (row.verdict === "fail") bin.failed++; }
@@ -435,23 +454,26 @@ export function scoreHistogram(rows: readonly Row[], bins = 10): { bins: ScoreBi
 export interface HeadToHead { axis: "prompt" | "target"; a: string; b: string; points: { key: string; label: string; x: number; y: number }[] }
 /**
  * Two prompts (else two targets) score against each other per case: x = score under A, y = under B. Only pairs where both
- * cells have a score; null when there are not exactly two prompts or targets or no pair is scored.
+ * cells have a score. Explicit selections support runs with more than two prompts or targets.
  */
-export function headToHead(rows: readonly Row[]): HeadToHead | null {
+export function headToHead(rows: readonly Row[], selection?: Pick<HeadToHead, "axis" | "a" | "b">): HeadToHead | null {
   const prompts = [...new Set(rows.map(row => row.strategy))]; const targets = [...new Set(rows.map(row => row.target))];
-  const axis = prompts.length === 2 ? "prompt" : targets.length === 2 ? "target" : null;
+  const axis = selection?.axis ?? (prompts.length === 2 ? "prompt" : targets.length === 2 ? "target" : null);
   if (!axis) return null;
-  const [a, b] = (axis === "prompt" ? prompts : targets) as [string, string];
+  const [a, b] = selection ? [selection.a, selection.b] : axis === "prompt" ? prompts : targets;
+  if (a === undefined || b === undefined || a === b) return null;
   const side = (row: Row) => (axis === "prompt" ? row.strategy : row.target);
-  const pairKey = (row: Row) => (axis === "prompt" ? `${row.test}|${row.target}` : `${row.test}|${row.strategy}`);
-  const scores = new Map<string, { x?: number; y?: number; label: string }>();
+  const pairKey = (row: Row) => (JSON.stringify([row.test, axis === "prompt" ? row.target : row.strategy]));
+  const scores = new Map<string, { x?: number | null; y?: number | null; label: string }>();
   for (const row of rows) {
-    if (typeof row.score !== "number") continue;
+    if (side(row) !== a && side(row) !== b) continue;
     const entry = scores.get(pairKey(row)) ?? { label: axis === "prompt" && targets.length > 1 ? `${row.test} (${row.target})` : axis === "target" && prompts.length > 1 ? `${row.test} (${row.strategy})` : row.test };
-    if (side(row) === a) entry.x ??= row.score; else entry.y ??= row.score;
+    // A duplicate on either side makes the match ambiguous, even if one reply has no score.
+    const key = side(row) === a ? "x" : "y";
+    entry[key] = entry[key] === undefined && Number.isFinite(row.score) ? row.score! : null;
     scores.set(pairKey(row), entry);
   }
-  const points = [...scores.entries()].filter(([, p]) => p.x !== undefined && p.y !== undefined).map(([key, p]) => ({ key, label: p.label, x: p.x!, y: p.y! }));
+  const points = [...scores.entries()].filter(([, p]) => p.x != null && p.y != null).map(([key, p]) => ({ key, label: p.label, x: p.x!, y: p.y! }));
   return points.length ? { axis, a, b, points } : null;
 }
 

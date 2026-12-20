@@ -10,17 +10,18 @@
  * run-id pattern, from `.redteam/runs` next to the config, and nothing is ever served by path. Run content is untrusted: the
  * store clips it, removes control characters and masks credentials, and every answer is JSON or a download.
  */
-import { existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { burpPayloads, ConfigError, labelRowsFromAttack, labelRowsFromEval, renderLabelsCsv, renderLabelsYaml, estimateRun, newCanary, samplePayload, dpoRowsFromEval, evalResultsToOtlp, evalResultsToSuites, parseConfigText, pickTrace, renderDpo, renderEvalOtlp, parseResults, planRunsStrategyOn, planTests, plannedCount, resultsToOtlp, type OtlpTraces, renderTabular, type EvalResults, type RedteamConfig, type RedteamResults, deleteRun, HistoryError, importRun, MAX_RUN_BYTES, LabelError, labelRun, nodeHistoryFs } from "@0/engine";
+import { burpPayloads, ConfigError, labelRowsFromAttack, labelRowsFromEval, renderLabelsCsv, renderLabelsYaml, estimateRun, newCanary, samplePayload, dpoRowsFromEval, evalResultsToOtlp, evalResultsToSuites, parseConfigText, pickTrace, renderDpo, renderEvalOtlp, parseResults, planRunsStrategyOn, planTests, plannedCount, resultsToOtlp, type OtlpTraces, renderTabular, type EvalResults, type RedteamConfig, type RedteamResults, deleteRun, HistoryError, importRun, isProductionResults, productionTrace, MAX_RUN_BYTES, LabelError, labelRun, nodeHistoryFs, EVAL_RESULTS_SCHEMA, RESULTS_SCHEMA, redactDeep } from "@0/engine";
 import { WebRequestError, json, readJsonObject } from "./dashboard-http.js";
-import { compareRuns, listRuns, loadRun, rawResults, RUN_ID, runLabels, type RunView } from "./redteam-store.js";
+import { compareRuns, LIMITS, listRuns, loadRun, rawResults, RUN_ID, runLabels, type RunView } from "./redteam-store.js";
 import { redact } from "../commands/redteam-run.js";
 import { MAX_PUBLISH_BYTES, publishRun, PublishError, runPagePath, SHARING_ENV, sharingEnabled } from "./redteam-publish.js";
 import { loadReviews, ReviewFileError, reviewsCsv } from "./redteam-reviews.js";
 import { configFromForm, discoverSetupTarget, formFromConfig, IMPORT_TEXT_BYTES, importEntries, setupOptions, testTarget, toYaml, type SetupDiscoverDeps, type TestTargetDeps } from "./redteam-setup-form.js";
-import { assertMayOwn, configVisible, memberTeamsOf, teamFilter, teamVisible, type MemberTeams } from "./redteam-teams.js";
+import { assertMayOwn, configTeam, configVisible, memberTeamsOf, teamFilter, teamVisible, type MemberTeams } from "./redteam-teams.js";
 
 export const EXPORT_FORMATS = ["json", "md", "sarif", "html", "junit", "csv", "burp", "failed", "dpo", "otlp", "reviews", "config", "labels", "labels-yaml", "frameworks"] as const;
 type ExportFormat = (typeof EXPORT_FORMATS)[number];
@@ -49,6 +50,8 @@ export interface RedteamRouteContext {
   dbPath?: string;
   /** The signed-in team member's display name, for review comments; undefined without team mode. */
   actor?: (req: IncomingMessage) => string | undefined;
+  /** Resolve the active session or a proposed reviewer in the same workspace. */
+  reviewIdentity?: (req: IncomingMessage, id?: string) => import("./redteam-assignments.js").ReviewIdentity | null;
   /** The console's public origin (server mode `--public-url`), so a share link names the address teammates use. */
   publicOrigin?: string;
   /** Test seam: the environment that can turn sharing off (ZERO_REDTEAM_SHARING). */
@@ -69,6 +72,8 @@ const isInside = (root: string, target: string): boolean => {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 };
 
+const isDanglingLink = (path: string): boolean => { try { return lstatSync(path).isSymbolicLink(); } catch { return false; } };
+
 /**
  * A path given by the browser, resolved against the project folder. Refused when it leaves the folder, also through a symbolic
  * link on the way: the nearest folder of the path that exists is resolved to its real path and checked again.
@@ -83,6 +88,8 @@ export function resolveInProject(root: string, given: string, label: string, opt
   while (!existsSync(existing)) { const parent = dirname(existing); if (parent === existing) break; rest.unshift(basename(existing)); existing = parent; }
   let real = join(realpathSync(existing), ...rest);
   if (options.followLeaf && existsSync(real)) real = realpathSync(real);
+  // A dangling symbolic link would be created through on the first write, wherever it points.
+  else if (options.followLeaf && isDanglingLink(real)) throw new WebRequestError(`${label} must be inside the project folder.`, 400);
   if (!isInside(realRoot, real)) throw new WebRequestError(`${label} must be inside the project folder.`, 400);
   return real;
 }
@@ -165,6 +172,8 @@ export function runTrace(dir: string, run: RunView, traceId: string): OtlpTraces
   let traces: OtlpTraces;
   if (run.kind === "eval") {
     if (!raw || typeof raw !== "object" || !Array.isArray((raw as Partial<EvalResults>).cells)) return undefined;
+    // A production trace run keeps the application's own spans for each scored trace: the timeline shows those, with real timing.
+    if (isProductionResults(raw)) return productionTrace(raw, traceId);
     traces = evalResultsToOtlp(raw as EvalResults);
   } else {
     try { traces = resultsToOtlp(parseResults(JSON.stringify(raw))); } catch { return undefined; }
@@ -224,6 +233,42 @@ export async function setupSample(body: Record<string, unknown>, context: Pick<R
 
 const defaultWrite = (path: string, text: string, exclusive: boolean): void => writeFileSync(path, text, { mode: 0o644, flag: exclusive ? "wx" : "w" });
 
+/**
+ * The saved run an uploaded `redteam run`/`redteam evals` results file already is, newest first; undefined for anything else (a run
+ * export is matched by its own id by importRun). Files are compared by a SHA-256 of what identifies one run: the schema, config hash,
+ * start and end time and the number of results. The run store keeps some run facts apart from the results (isolation), so the whole
+ * text of a saved run's results can differ from the file the run wrote. A file without a start time is compared by its whole content
+ * after the redaction the import applies.
+ */
+export function importedCopyOf(dir: string, text: string, clean: (text: string) => string, hidden: (id: string) => boolean = () => false): string | undefined {
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { return undefined; }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const schema = (value as Record<string, unknown>)["schema"];
+  if (schema !== RESULTS_SCHEMA && schema !== EVAL_RESULTS_SCHEMA) return undefined;
+  const digest = (results: unknown): string => {
+    const r = (typeof results === "object" && results !== null ? results : {}) as Record<string, unknown>;
+    const entries = Array.isArray(r["cells"]) ? r["cells"] : Array.isArray(r["results"]) ? r["results"] : [];
+    const identity = typeof r["startedAt"] === "string" && r["startedAt"]
+      ? ["run", r["schema"], r["configHash"] ?? "", r["startedAt"], r["completedAt"] ?? "", entries.length]
+      : ["content", redactDeep(results, clean)];
+    return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  };
+  const wanted = digest(value);
+  let names: string[];
+  try { names = readdirSync(dir); } catch { return undefined; }
+  const ids = names.filter(name => name.endsWith(".json") && RUN_ID.test(name.slice(0, -5))).map(name => name.slice(0, -5)).sort().reverse().slice(0, LIMITS.runs);
+  for (const id of ids) {
+    try {
+      const file = join(dir, `${id}.json`);
+      if (statSync(file).size > LIMITS.fileBytes) continue;
+      const results = (JSON.parse(readFileSync(file, "utf8")) as { results?: unknown }).results;
+      if (results !== undefined && digest(results) === wanted && !hidden(id)) return id;
+    } catch { /* unreadable: not a match */ }
+  }
+  return undefined;
+}
+
 /** Answers /api/redteam/... and returns true, or returns false for any other path. */
 export async function handleRedteamRequest(req: IncomingMessage, res: ServerResponse, url: URL, context: RedteamRouteContext): Promise<boolean> {
   if (!url.pathname.startsWith("/api/redteam/")) return false;
@@ -236,9 +281,23 @@ export async function handleRedteamRequest(req: IncomingMessage, res: ServerResp
     const { handleRedteamJobsRequest } = await import("./redteam-jobs-routes.js");
     if (await handleRedteamJobsRequest(req, res, url, context)) return true;
   }
+  if (route === "inventory/software" || route === "inventory/crypto") {
+    if (!reading) throw new WebRequestError("Use GET to read the project inventory.", 405);
+    const { projectInventory } = await import("./project-inventory.js");
+    json(res, 200, { report: await projectInventory(context.root, route === "inventory/software" ? "software" : "crypto") });
+    return true;
+  }
   if (route === "model-scans" || route.startsWith("model-scans/")) {
     const { handleModelScanRequest } = await import("./model-scan-routes.js");
     if (await handleModelScanRequest(req, res, url, context)) return true;
+  }
+  if (route === "datasets" || route.startsWith("datasets/")) {
+    const { handleRedteamDatasetRequest } = await import("./redteam-dataset-routes.js");
+    if (await handleRedteamDatasetRequest(req, res, url, context)) return true;
+  }
+  if (route === "proofs" || route.startsWith("proofs/")) {
+    const { handleRedteamProofRequest } = await import("./redteam-proof-routes.js");
+    if (await handleRedteamProofRequest(req, res, url, context)) return true;
   }
   if (route === "reviews" || route.startsWith("reviews/")) {
     const { handleRedteamReviewRequest } = await import("./redteam-review-routes.js");
@@ -254,6 +313,11 @@ export async function handleRedteamRequest(req: IncomingMessage, res: ServerResp
   }
   const teams = memberTeamsOf(context, req);
   const notFound = () => json(res, 404, { error: "Not found" });
+  const runHidden = (dir: string, id: unknown): boolean => {
+    if (teams === null || typeof id !== "string" || !RUN_ID.test(id)) return false;
+    const existing = loadRun(dir, id);
+    return ("run" in existing && !teamVisible(existing.run.team, teams)) || (!("run" in existing) && existing.status !== 404);
+  };
 
   // S105/S107 clips from the caches next to the config, for the report's players.
   if (route.startsWith("media/")) {
@@ -277,7 +341,18 @@ export async function handleRedteamRequest(req: IncomingMessage, res: ServerResp
     if (!configVisible(file, teams)) { json(res, 404, { error: "config does not exist." }); return true; }
     if (stat.size > MAX_LOAD_BYTES) throw new WebRequestError(`config is larger than ${MAX_LOAD_BYTES / 1024} KiB.`, 400);
     let config: RedteamConfig;
-    try { config = parseConfigText(readFileSync(file, "utf8"), { baseDir: dirname(file) }); } catch (error) { json(res, 422, { error: problem(error) }); return true; }
+    const text = readFileSync(file, "utf8");
+    try { config = parseConfigText(text, { baseDir: dirname(file) }); } catch (error) {
+      // A config without targets (one that only scores production traces, say) is not a broken file: there is no red team setup in it
+      // yet, so the builder opens empty with a note instead of an error. Any other problem is still refused.
+      let partial: RedteamConfig | undefined;
+      try { partial = parseConfigText(text, { baseDir: dirname(file), requireTargets: false }); } catch { /* the first problem stands */ }
+      if (!partial || partial.targets.length || partial.guardrail) { json(res, 422, { error: problem(error) }); return true; }
+      const name = basename(file);
+      json(res, 200, { path: file, output: relative(realpathSync(context.root), file), form: null,
+        note: `${name} has no targets yet${partial.tracing?.score ? " (it scores production traces)" : ""}, so the builder starts empty. Saving to ${name} asks before replacing it; pick another file name to keep it.` });
+      return true;
+    }
     // The builder has no field for generator files (`generators: [{ file }]`); saving from it would drop them, so it does not open such a config.
     if (config.customGenerators?.length) { json(res, 422, { error: `generators: this config lists generator files (${config.customGenerators.map(gen => gen.file).join(", ").slice(0, 200)}), which the builder cannot edit yet; edit redteam.yaml directly.` }); return true; }
     json(res, 200, { path: file, output: relative(realpathSync(context.root), file), form: formFromConfig(config) });
@@ -353,10 +428,15 @@ export async function handleRedteamRequest(req: IncomingMessage, res: ServerResp
     if (method !== "POST") throw new WebRequestError("Use POST with { run } to publish a saved run.", 405);
     if (!sharingEnabled(context.env)) { json(res, 403, { code: "sharing_disabled", error: `Sharing is turned off on this console (${SHARING_ENV}).` }); return true; }
     const config = url.searchParams.get("config");
-    const { dir } = runsLocation(context.root, config);
+    const { configPath, dir } = runsLocation(context.root, config);
+    if (!configVisible(configPath, teams)) { notFound(); return true; }
     const body = await readJsonObject<Record<string, unknown>>(req, MAX_PUBLISH_BYTES);
+    const rawRun = body["run"];
+    const sentId = typeof rawRun === "object" && rawRun !== null && !Array.isArray(rawRun) ? (rawRun as Record<string, unknown>)["id"] : undefined;
+    if (runHidden(dir, sentId)) { notFound(); return true; }
     try {
-      const published = publishRun(dir, body);
+      const owner = configTeam(configPath);
+      const published = publishRun(dir, body, nodeHistoryFs, "team" in owner ? owner.team : undefined);
       const path = runPagePath(published.id, config);
       json(res, published.status, { id: published.id, path, ...(context.publicOrigin ? { url: new URL(path, context.publicOrigin).href } : {}) });
     } catch (error) {
@@ -375,14 +455,36 @@ export async function handleRedteamRequest(req: IncomingMessage, res: ServerResp
   // parsed as JSON, checked, redacted and written to .redteam/runs under a run id; nothing in it decides a path. Same right as rename.
   if (route === "runs/import") {
     if (method !== "POST") throw new WebRequestError("Use POST with the file's text.", 405);
-    const { dir } = runsLocation(context.root, url.searchParams.get("config"));
+    const { configPath, dir } = runsLocation(context.root, url.searchParams.get("config"));
+    if (!configVisible(configPath, teams)) { notFound(); return true; }
     const body = await readJsonObject<Record<string, unknown>>(req, MAX_IMPORT_BODY);
     if (typeof body["text"] !== "string") throw new WebRequestError("text must be the file's content.", 400);
     for (const flag of ["newId", "force"] as const) if (body[flag] !== undefined && typeof body[flag] !== "boolean") throw new WebRequestError(`${flag} must be true or false.`, 400);
     if (body["newId"] === true && body["force"] === true) throw new WebRequestError("Send newId or force, not both.", 400);
+    if (teams !== null) {
+      let top: Record<string, unknown> = {};
+      try { const parsed = JSON.parse(body["text"]) as unknown; if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) top = parsed as Record<string, unknown>; } catch { /* importRun reports parse error */ }
+      if (body["newId"] !== true && runHidden(dir, top["id"])) { notFound(); return true; }
+      // An exported run keeps its team on import: only a member of that team may bring it in.
+      if (typeof top["team"] === "string") assertMayOwn(top["team"], teams);
+    }
     const name = typeof body["name"] === "string" ? basename(body["name"].slice(0, 200)) : "upload.json";
+    // The same results file imported twice would be a second copy of one run; say which run it is instead (newId keeps both).
+    if (body["newId"] !== true && body["force"] !== true) {
+      const existing = importedCopyOf(dir, body["text"], text => redact(text, ""), id => teams !== null && runHidden(dir, id));
+      if (existing) { json(res, 409, { error: `This file is already imported as ${existing}.`, existing }); return true; }
+    }
+    // The run belongs to the config's team, never to a team named in the file; a replaced run keeps the team it had.
+    const owner = configTeam(configPath);
+    let team = "team" in owner ? owner.team : undefined;
+    if (body["force"] === true && body["newId"] !== true) {
+      let targetId: unknown;
+      try { const parsed = JSON.parse(body["text"]) as unknown; if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) targetId = (parsed as Record<string, unknown>)["id"]; } catch { /* importRun reports parse error */ }
+      const existing = typeof targetId === "string" && RUN_ID.test(targetId) ? loadRun(dir, targetId) : undefined;
+      if (existing && "run" in existing && existing.run.team) team = existing.run.team;
+    }
     try {
-      const done = importRun(body["text"], { dir, fs: nodeHistoryFs, redact: text => redact(text, ""), sourceName: name, ...(body["newId"] === true ? { newId: true } : {}), ...(body["force"] === true ? { force: true } : {}) });
+      const done = importRun(body["text"], { dir, fs: nodeHistoryFs, redact: text => redact(text, ""), sourceName: name, team: team ?? null, ...(body["newId"] === true ? { newId: true } : {}), ...(body["force"] === true ? { force: true } : {}) });
       json(res, 200, { id: done.id, kind: done.kind, source: done.source, replaced: done.replaced });
     } catch (error) {
       if (error instanceof HistoryError) { json(res, /already in the history/.test(error.message) ? 409 : 400, { error: error.message }); return true; }
@@ -397,8 +499,10 @@ export async function handleRedteamRequest(req: IncomingMessage, res: ServerResp
     const id = manage[1]!;
     if (!RUN_ID.test(id)) { json(res, 404, { error: "not a run id" }); return true; }
     const { configPath, dir } = runsLocation(context.root, url.searchParams.get("config"));
+    if (!configVisible(configPath, teams)) { notFound(); return true; }
     const loaded = loadRun(dir, id);
-    if (!("run" in loaded)) { json(res, loaded.status, { error: loaded.error }); return true; }
+    if ("run" in loaded && !teamVisible(loaded.run.team, teams)) { notFound(); return true; }
+    if (!("run" in loaded)) { json(res, teams === null ? loaded.status : 404, { error: teams === null ? loaded.error : "Not found" }); return true; }
     try {
       if (method === "DELETE") {
         const reviewsDir = resolveInProject(context.root, join(dirname(configPath), ".redteam", "reviews"), "reviews directory", { followLeaf: true });
@@ -428,7 +532,11 @@ export async function handleRedteamRequest(req: IncomingMessage, res: ServerResp
   }
   if (route === "library") {
     const { buildLibrary } = await import("./redteam-library.js");
-    json(res, 200, buildLibrary(dir));
+    if (!configVisible(configPath, teams)) {
+      json(res, 200, { prompts: [], datasets: [], runs: 0, skipped: [], truncated: false });
+      return true;
+    }
+    json(res, 200, buildLibrary(dir, teams !== null ? run => teamVisible(run.team, teams) : undefined));
     return true;
   }
   const one = /^runs\/([^/]+)(\/export|\/trace)?$/.exec(route);

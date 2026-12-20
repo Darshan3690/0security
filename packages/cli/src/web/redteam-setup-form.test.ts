@@ -136,6 +136,13 @@ describe("form <-> config", () => {
     expect(() => configFromForm({ purpose: "x", targets: [{ kind: "websocket", name: "w", url: "https://x.test" }] })).toThrow(/ws\(s\) URL/);
   });
 
+  it("preserves chat generation settings and exposes the supported reasoning effort names", () => {
+    const params = { temperature: 0, top_p: 0.9, stop: ["\n", " END "], reasoning_effort: "medium" };
+    const config = validateConfig({ purpose: "example", targets: [{ kind: "chat", name: "bot", endpointEnv: "URL", modelEnv: "MODEL", params }] });
+    expect(configFromForm(formFromConfig(config) as unknown as Record<string, unknown>).targets[0]).toMatchObject({ params });
+    expect(setupOptions().reasoningEfforts).toContain("medium");
+  });
+
   it("round-trips defaults, a plain remote flag and an evals block", () => {
     const evals = {
       prompts: [{ id: "p1", template: "Answer: {{question}}" }],
@@ -295,6 +302,16 @@ describe("form <-> config", () => {
 });
 
 describe("setup options", () => {
+  it("exposes each check and its accepted editor field, including negated forms", () => {
+    const { assertionTypes, assertionRegistry } = setupOptions();
+    for (const [id, definition] of Object.entries(assertionRegistry)) {
+      expect(assertionTypes).toEqual(expect.arrayContaining([id, `not-${id}`]));
+      if (definition.editor) expect(definition.fields, id).toContain(definition.editor.key);
+    }
+    expect(assertionRegistry.regex.editor).toEqual({ key: "pattern", type: "text" });
+    expect(assertionRegistry.similar.scored).toBe(true);
+  });
+
   it("offers the catalog, framework presets, every strategy, providers and kinds", () => {
     const options = setupOptions();
     expect(options.generators.length).toBeGreaterThan(200);
@@ -426,6 +443,10 @@ describe("setup routes: load and test-target", () => {
     }
     expect((await get("/api/redteam/setup/load?config=missing.yaml")).status).toBe(404);
     expect((await get("/api/redteam/setup/load?config=bad.yaml")).status).toBe(422);
+    writeFileSync(join(root, "traces.yaml"), "purpose: A support bot\njudge: deterministic\ntracing:\n  score:\n    assert:\n      - {type: not-icontains, value: x}\n");
+    const empty = await get("/api/redteam/setup/load?config=traces.yaml");
+    expect(empty.status).toBe(200);
+    expect(await empty.json()).toMatchObject({ output: "traces.yaml", form: null, note: expect.stringContaining("no targets yet (it scores production traces)") });
     expect((await post("/api/redteam/setup/load?config=configs/rt.yaml", {})).status).toBe(405);
   });
 

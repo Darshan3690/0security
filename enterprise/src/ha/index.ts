@@ -16,3 +16,26 @@ export type { LeaderElectorOptions, LeaderRole } from "./leader.js";
 export { HaRuntime } from "./runtime.js";
 export type { DrainResult } from "./runtime.js";
 export type { HaRuntimeOptions } from "./runtime.js";
+export { PostgresAuthStateStore, PostgresCounterStore } from "./postgres-auth-state.js";
+export { PostgresTeamUserStore, TeamUserConflictError as HaTeamUserConflictError } from "./postgres-team-users.js";
+export type { HaTeamUserInput, HaTeamUserRow, HaTeamRoleSource, HaTeamUserSource } from "./postgres-team-users.js";
+export { PostgresScimStore } from "./postgres-scim-store.js";
+export type { HaScimGroupRecord, HaScimTokenRecord } from "./postgres-scim-store.js";
+export { AUDIT_LOCK_KEY, PostgresAuditLogStore } from "./postgres-audit-log.js";
+export type {
+  HaAuditChainKit, HaAuditChainRow, HaAuditCheckpoint, HaAuditEvent, HaAuditInput, HaAuditPage, HaAuditPruneResult, HaAuditQuery, HaAuditRangeQuery,
+} from "./postgres-audit-log.js";
+export { PostgresFindingsAccessKeyStore } from "./postgres-findings-access.js";
+export type { HaFindingsAccessKeyRecord, HaFindingsKeyScope } from "./postgres-findings-access.js";
+export { PostgresCollaborationRoomStore } from "./postgres-collaboration.js";
+export type { HaCollaborationRoom } from "./postgres-collaboration.js";
+export { PostgresWebhookSecretBackend } from "./postgres-webhook-secrets.js";
+export type { HaWebhookSecretFile } from "./postgres-webhook-secrets.js";
+export { FINDINGS_RECORD_LOCK_KEY, PostgresFindingsRecordStore } from "./postgres-findings-record.js";
+export type { HaFamilyChange, HaFindingsRecordKit, HaPulledEntry, HaRecordEdit, HaRecordEntry, HaRecordKey, HaRecordKind, HaRecordTransaction } from "./postgres-findings-record.js";
+export { POSTGRES_NOW_MS_SQL, PostgresSharedSql, SHARED_STORE_LOCK_KEYS, numberPlaceholders } from "./postgres-shared-sql.js";
+export type { HaSql, HaSqlRow } from "./postgres-shared-sql.js";
+export { PostgresReplicaLeaseStore } from "./replica-lease.js";
+export { PostgresCursorStore } from "./postgres-cursors.js";
+export { CHANGE_CHANNEL, PostgresChangeFeed } from "./change-feed.js";
+export type { HaChangeKind, HaChangeNotice, PostgresChangeFeedOptions } from "./change-feed.js";

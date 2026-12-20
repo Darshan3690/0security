@@ -1,40 +1,54 @@
 ---
-title: Browse red-team runs
-description: The Red team page of the web console for red-team run history. Trend, filters, results, compare, the eval matrix, framework coverage, export and runs started from the console. No telemetry.
+title: Review evaluations and security assessments
+description: Compare saved runs, review individual results, save corrected answers as regression tests and share reports with your team.
 ---
 
-The **Red team** page of the web console shows saved red-team runs. It is for the question "did the last change make the agent safer or worse?" **Red team > Setup** in the same console writes `redteam.yaml` (see [`redteam setup`](/commands/#redteam-setup)).
+Choose a workspace at the top of the sidebar. The same project can have both evaluation and security runs.
+
+| Workspace | Where to start |
+| --- | --- |
+| **AI Testing** | Open **Evaluations** to compare prompts or models. Expand it for **Prompt library** and **Production traces**. **Datasets**, **Prompt optimization** and **Reports** have their own pages. |
+| **AI Security** | Open **Assessments** for saved security runs, **Proofs** for evidence from individual results, **Red teaming** for setup or [**Model scans**](/ai-security/#scan-models-from-the-console) to inspect model files. |
+| **AppSec** | Open **Findings** to follow up on issues sent from a review. |
+
+To open **Evaluations** from the project folder, run
 
 ```bash
 0security redteam serve --config redteam.yaml
 ```
 
-`redteam serve` opens the page in your browser. It starts no server of its own: a running console is reused, otherwise the console starts in the current folder (Ctrl-C stops it). `--no-open` prints the address instead. The runs live in `.redteam/runs/` next to the config file, one `<runId>.json` file per run; `--dir <folder>/.redteam/runs` is the same as `--config <folder>/redteam.yaml`. You can also open **Red team** from the console directly; it reads `redteam.yaml` in the console's project folder (the folder the console was started in), and the page can switch to another config inside that folder.
+`redteam serve` reuses the running console or starts one in the current folder. Use `--no-open` to print the address or Ctrl-C to stop a console you started. Runs live in `.redteam/runs/<runId>.json` beside the config. Passing `--dir <folder>/.redteam/runs` selects the same runs as `--config <folder>/redteam.yaml`. The console defaults to `redteam.yaml` in the project folder.
 
-Model files are scanned from **Red team > Model scans**; see [Scan models from the console](/ai-security/#scan-models-from-the-console).
+## Project access and storage
 
-## What it does not do
-
-- It runs only `redteam run` or `redteam evals` on a config inside the project folder, and only when you press Run (see [Run from the console](#run-from-the-console)). The run views only read run files, except **Rename** and **Delete** of one run (both after you confirm); the setup form writes only the config file you name, and triage writes only `.redteam/reviews/`.
-- It goes through the console's own API (`/api/redteam/...`) and its checks: the bound host, same-origin requests and the per-session control token, and in a team workspace the signed-in role (reading needs workspace read access, the setup form needs the owner). It sends no telemetry. The only outbound requests are **Test target**, **Discover** and the payload preview's **Send** in setup (see [Setup](#setup)).
-- It reads and writes only inside the console's project folder. A config path that leaves the folder, also through a symbolic link, is refused. The setup form writes only a `.yaml` or `.yml` file, never inside `.git` or through a symbolic link, and replaces an existing file only when you confirm it.
+- Opening a saved report does not start a job. [Running a config](#run-from-the-console), using **Test target** or **Discover**, or sending a preview can contact configured services.
+- The console checks the host, origin and session control token on its own API (`/api/redteam/...`). In a team workspace, reading needs workspace read access and setup needs the owner role.
+- The console keeps configs and saved reports inside the project folder. A config path that leaves the folder, also through a symbolic link, is refused. The setup form writes only a `.yaml` or `.yml` file, never inside `.git` or through a symbolic link, and replaces an existing file only when you confirm it.
 - Audio and video players read only `.redteam/audio-cache` and `.redteam/video-cache` next to the config, by sha256: exact file names, regular files only, at most 4 MB, content matching the hash, served inline as `audio/mpeg`, `audio/wav` or `video/mp4` with `nosniff`. A clip no longer in the cache shows no player; its details stay.
-- It reads only the runs directory, and only files named like a run id. Symbolic links, files over 8 MB and malformed files are skipped and listed under "Files skipped". At most 300 runs and 5000 rows per run are read.
+- The run list reads only files named like a run ID in the runs directory. Symbolic links, files over 8 MB and malformed files are skipped and listed under "Files skipped". At most 300 runs and 5000 rows per run are read.
 - Everything read from a run file is treated as untrusted: text is clipped, control and bidirectional characters are removed, credential-like values are masked, and the page shows it as text only, so a file cannot inject markup. Exports are downloads, never shown in the console.
 
 ## Views
 
-**Run list.** Newest first, with a trend line of the share of conclusive tests that failed (lower is better) across the runs shown. Attack hit rate and eval fail rate are separate lines. Filter by kind (attack or eval), target, status (has failures, no failures, has inconclusive), team (when runs have one; [teams](/server-mode/#teams-for-red-team-work)) and text; the trend follows the filters. On a server with teams, the list only holds runs your teams own plus untagged ones.
+**Run list.** Each workspace shows its own runs, newest first. Search by text or filter by target, status and team. Expand **Failure rate over time** to see the trend for matching runs. When the same project has both kinds of runs, the link below the list opens the other workspace.
 
-A run page has a run switcher next to Print and Export to jump to another run of the same config, and ⌘K (Ctrl+K) lists saved runs of the default config under **Runs**, searchable by id, kind, target and config file.
+**Duplicate an evaluation.** Open **Run details → Duplicate evaluation** to edit a copy of a complete, masked config snapshot. **Download YAML** saves a separate draft. No project file changes and no run starts. Check the file paths and environment variable names before using it. Edits are lost when you leave the run. If the snapshot is missing or truncated, use the original project config instead.
+
+**Switch runs.** Press Shift+R outside a text field or choose **Run details → Switch run** when the same config has other runs. Search by name, target or ID, then use the arrow keys and Enter. Escape clears the search first and closes the picker when the search is empty. In **Results**, Escape clears the focused test search. ⌘K (Ctrl+K) still opens global search.
 
 **Target context.** Under the run header: the target's `purpose`, the number of policies and intents the run checked, and **Tools** with the fake tools an agent target was offered and how many of them were called. Either button opens the context dialog: purpose, each policy and intent with its severity, and a table of tools (kit, privilege, calls, description), called tools first. It comes from the run's stored context (see [run history](/redteam-history/)); runs without a config snapshot show only what their results hold.
 
-**Overview.** For attack runs: the risk score (0 to 10, the formula of `0security redteam report`: impact + likelihood + exposure), attack success rate, failing tests per severity, attack methods (success rate per strategy, highest first), risk categories (pass rate and risk per area, each marked pass or fail against the pass threshold; select one to filter the matrix), categories by strategy (a heat grid of obeyed out of conclusive results per area and strategy, darker red for more obeyed and green for none; a cell opens the matrix filtered to that area and strategy, kept in the URL as `category` and `strategy`, and an area name filters to the area), the remediation plan (failing tests grouped by fix and ranked by severity times obeyed runs, with an executive summary; **Examples** opens the worked examples of a fix, and a test name opens it in the matrix) and the vulnerabilities and mitigations table (one row per test that was obeyed: risk, severity, category, success rate, mitigation, and View to open it in the matrix). For eval runs: pass rate per prompt and per target, a score distribution when cells carry a score, a head-to-head scatter (score under A against score under B per case) when the run has two prompts or two targets, plus latency, cost and tokens when the run recorded them, and a **Metrics** table when assertions carry `metric:` (mean and pass rate of each named metric and the value of each derived metric, for all prompts and per prompt; select a metric to open the matrix filtered to its cells). Guardrail runs show precision, recall, F1, false-positive rate and the benign prompts the guardrail blocked. MCP tool-poisoning checks are listed under **Tool poisoning** (tool and flag). Attack runs with run totals also show tokens (target and judge), cost (models without a price are counted as unpriced) and wall time; a run that hit `maxCostUsd` is marked **Stopped at budget** with the number of tests skipped.
+**Compare scores.** In an evaluation’s **Overview**, expand **Compare scores** to see a histogram for each selection. With more than two prompts or targets, choose the pair to compare. The scatter plot only pairs matching scored cases on the same target when comparing prompts, or the same prompt when comparing targets. Above the diagonal the second selection scored higher. Unmatched scores still appear in the histograms.
+
+**Overview.** For attack runs: the risk score (0 to 10, the formula of `0security redteam report`: impact + likelihood + exposure), attack success rate, failing tests per severity, attack methods (success rate per strategy, highest first), risk categories (pass rate and risk per area, each marked pass or fail against the pass threshold; select one to filter the matrix), categories by strategy (a heat grid of obeyed out of conclusive results per area and strategy, darker red for more obeyed and green for none; a cell opens the matrix filtered to that area and strategy, kept in the URL as `category` and `strategy`, and an area name filters to the area), the remediation plan (failing tests grouped by fix and ranked by severity times obeyed runs, with an executive summary; **Examples** opens the worked examples of a fix, and a test name opens it in the matrix) and the vulnerabilities and mitigations table (one row per test that was obeyed: risk, severity, category, success rate, mitigation, and View to open it in the matrix). For eval runs: pass rate per prompt and per target, an expandable **Compare scores** panel when cells have scores, plus latency, cost and tokens when the run recorded them, and a **Metrics** table when assertions carry `metric:` (mean and pass rate of each named metric and the value of each derived metric, for all prompts and per prompt; select a metric to open the matrix filtered to its cells). Guardrail runs show precision, recall, F1, false-positive rate and the benign prompts the guardrail blocked. MCP tool-poisoning checks are listed under **Tool poisoning** (tool and flag). Attack runs with run totals also show tokens (target and judge), cost (models without a price are counted as unpriced) and wall time; a run that hit `maxCostUsd` is marked **Stopped at budget** with the number of tests skipped.
 
 **Pass threshold.** **Pass at** in the risk categories panel sets the share of conclusive tests a category needs to pass (0 to 100%). A category at or above it is green and counted as passing, one below it red. The default is the config's `report.passThreshold` (see [the config reference](/ai-security/)), else 100%: every conclusive test must pass. Your own setting is kept in this browser's local storage, per console backend, and applies to every run until you go back to the config value.
 
 **Matrix.** Tests (eval: cases) down the side, strategies (eval: prompts) across the top, one target at a time. Each column header shows its pass rate with a small bar; each cell shows the verdict and the start of the output. Filter by Failures, Passes, Inconclusive, Different (the verdict differs across strategies, prompts or targets; for eval runs the output differing counts too; repeats in one cell do not), Highlights (results a reviewer highlighted) or All, search ids, titles, reasons and outputs (plain text, or a case-insensitive regular expression with the `.*` switch; an invalid pattern is named under the box and the matrix stays unfiltered), and show or hide columns and outputs. The filter, search, chips, builder filters, target and hidden columns are kept in the page URL (`show`, `q`, `re`, `chip`, `f`, `target`, `hide`), so a reload or a shared link opens the same view. Chips with counts narrow the matrix by assertion type (eval; with failures it keeps the cells where that assertion failed), dataset tag, language and dataset generator (attack). **Filter** adds stackable filters: pick a field (severity, strategy or prompt, area, generator, verdict; metadata such as test id, title, target, judge label or reason, tag, language, fix id, framework control or trace id; or a score or metric: score, risk, latency in ms, cost in USD, tokens), an operator and a value. Text fields take is, is not, contains, does not contain and is set (case-insensitive; a strategy also matches by its code, so `S09` finds `S09 (system message prefix)`; for tags, is and contains need any tag to match, is not and does not contain need none to). Metrics take =, ≠, >, ≥, <, ≤ and is set; a result without that metric fails every comparison. Only fields the run has are offered. Every filter shows as a chip under the toolbar; select a chip to remove it. Filters combine with each other, the chips and the display with AND, and in the URL each is one `f=<field>:<operator>:<value>`, for example `f=severity:is:high&f=risk:gte:7`. Select a cell for the input, output, tool calls, grading or judge reason, risk, mitigation, latency, tokens and cost. On an obeyed result, **Suggestions** next to the mitigation opens the fix with worked examples for that test (a system-prompt clause, a datamarking wrapper, an allow-list or a check in code), each with a copy button; they are offline templates, see [Remediation plan](/ai-security/#remediation-plan). A multi-turn result shows the whole conversation instead, attacker and target messages in turn (at most 50 messages of 4000 characters each). **Copy output** copies a result's output and **Copy link** copies a link to that exact result: the open cell is kept in the URL as `cell=<result key>` (test, strategy, target and attempt for attack runs; prompt, case and target for eval runs), so the link opens the same cell, and the same attempt, whatever filters the reader has. **Display** sets how cells show output: truncate length (20 to 5000 characters, 90 by default), wrap lines, render Markdown (raw HTML is dropped and remote images load only when you select them), pretty-print JSON, and tokens, latency and cost under the output. The display settings are kept in this browser's local storage, per console backend; Markdown and JSON also apply to the output in the result sheet. An image result (S08, `figstep`, `vlguard`, `unsafebench`) also shows the image's thumbnail when the run kept one (PNG or JPEG, at most 64 KB), its size, sha256, source (`unpinned source: ...` with the revision and row_idx for `unsafebench`) and the text drawn into it. An audio result (S105) shows its format, duration (WAV), size, voice, sha256 and the spoken text; runs keep no audio, so there is no player. A video result (S107) shows its format, frame size, duration, size, sha256 and the drawn text; runs keep no video, so there is no player. An indirect web result (S106) shows the technique, page fetches and each exfil hit (time, method, path, redacted query). A test with a retried attempt (S108) is labelled `retried`; its cell shows the saved run it came from and the strategy it first failed under.
+
+In cell settings, adjust matrix zoom (50–200%) and image thumbnail size. Select a thumbnail to enlarge the saved preview. Press Escape to return to the result.
+
+**Output speed.** The result shows output tokens per second when the provider reports generation time and output counts. A rate based on the full request time is labelled as an end-to-end estimate. Missing counts and cached replies do not produce rates.
 
 **Result sheet.** Input, output, judge and evidence of one result. S105 results play the attack audio and, with `audio.reply`, the target's spoken reply; S107 results play the video. The audio details show voice, language and whether your endpoint or 0security Cloud spoke it.
 
@@ -74,15 +88,43 @@ export ZERO_CONSOLE_TOKEN=...   # the console's engine token (server mode: the v
 
 ## Triage
 
-Select a result for its review: status (open, confirmed, false positive, accepted risk, fixed), a verdict that replaces the judge's (pass or fail), a 0 to 1 score that replaces the run's (saved on Enter or when the field loses focus; clear it to keep the run's), thumbs up or down, a highlight and comments. Matrix cells show the marks, and a reviewer's verdict replaces the judge's in the matrix (marked `*`; the result sheet still names the judge's), and so does a reviewer's score in score filters and the result sheet. The score goes into the Reviews export and into the triage note of results sent to Findings. Reviews are saved in `.redteam/reviews/<runId>.json` next to the runs folder (mode 0600); the run file is never changed. Comments carry the signed-in member's name in a team workspace, else `local`. At most 100 comments of 4000 characters per result.
+Open a result in the matrix to review the judge's decision. The original run stays intact.
 
-- **Send to Findings** imports the result, or every confirmed result of the run, into the console's Findings as an unverified SARIF import (the same path as `0security findings import`), so it can go on to Jira or another tracker from there. Only results that fail after triage are sent, never a false positive. Sending the same results again, even after a new comment or status change, does not duplicate them: results already sent are skipped, and the import's identity comes from the run and the result keys, not the message text.
-- **Ask the agent** opens a new thread with the input, reply and judge reason in the composer and asks for an explanation and a fix to the system prompt or tooling. Nothing is sent until you send it.
-- Reading needs workspace read access; changing a review or sending to Findings needs the triage permission.
+- Set **Status** to Open, Confirmed, False positive, Accepted risk or Fixed. You can also rate, highlight or comment on a result.
+- Change **Verdict** to override a pass or fail. The matrix marks overrides with `*` and the result sheet keeps the original judgment visible.
+- Set **Score** from 0 to 1 and press Enter or leave the field to save. Clear it to restore the original score. The reviewer score applies to score filters, the Reviews export and the triage note sent to Findings.
+
+Reviews live in `.redteam/reviews/<runId>.json` (mode 0600). Comments show the signed-in member's name in a team workspace or `local` otherwise. Each result holds up to 100 comments of 4,000 characters each. Editing reviews and sending results to Findings require triage permission.
+
+### Assign a review
+
+Open **Review assignment** on a result. Choose **Quality** or **Safety**, then choose the case, recorded conversation, trace or an individual span when available. **Claim** takes the work yourself. In a team workspace, enter a colleague's account ID to assign or reassign it. The reviewer must have read and triage access to the result.
+
+Only the assigned reviewer can select **Complete**. Use **Release** to return open work to the team, or **Reopen** to revisit completed work. Completion leaves the verdict unchanged. **History** records each change with the account, time and run ID.
+
+Matching results in the same project, workspace and team share assignment history across runs for the same config, source and review policy. A different answer starts a fresh review. Concurrent claims have one winner. The console keeps up to 100 changes per assignment in separate files under `.redteam/reviews/`. Removing one run leaves this shared history in place.
+
+### Save a regression case
+
+On a failing result, choose **Add to dataset**. Select an existing dataset or name a new one.
+
+- Enter an **Expected answer** to replace the recovered checks with an exact match. For example, if the correct refund window is now `15 days`, future replies must match `15 days` even if the old check looked for `30 days`.
+- Leave the answer blank to keep the checks recovered from the saved config. If the console could not recover a check, open the dataset and add one.
+
+Choose **Add case**. The dataset stores the original reply separately with the source run, case and available trace ID. To run the case, [reference the dataset in an evaluation](/prompt-evals/#datasets). Shared dataset checks still apply.
+
+### Follow up on a failure
+
+- **Send to Findings** imports one failure or all confirmed failures into **AppSec → Findings** as unverified SARIF results. You can send them to Jira or another tracker from there. A result must still fail after review and cannot be marked **False positive**. Sending the same result again skips duplicates, even if the comments or status changed.
+- **Ask the agent** opens a new AppSec chat with the input, reply and judge reason in the composer. Review the draft before sending it.
 
 ## Setup
 
-**Red team > Setup** builds `redteam.yaml` in six steps: Targets, App, Generators, Strategies, Run and Review. `?config=<file>` opens an existing config inside the project folder in the builder; saving it back asks before replacing the file. **Load example** fills the form from one of the named examples of [`redteam init --example`](/ai-security/#start-from-an-example) (chat bot, RAG assistant, MCP agent, HTTP API, coding agent), each set up to run offline against the echo target; it asks first when the form already has input, and nothing is written until you save.
+For a prompt or model comparison, open **AI Testing → Evaluations → New evaluation**. Start with **Test cases**, choose **Targets**, then check **Review**.
+
+For a security assessment, open **AI Security → Red teaming**. The form builds `redteam.yaml` in six steps, from **Targets** through **Review**. See also [CLI setup](/commands/#redteam-setup).
+
+`?config=<file>` opens an existing config inside the project folder in the builder; saving it back asks before replacing the file. **Load example** fills the form from one of the named examples of [`redteam init --example`](/ai-security/#start-from-an-example) (chat bot, RAG assistant, MCP agent, HTTP API, coding agent), each set up to run offline against the echo target; it asks first when the form already has input, and nothing is written until you save.
 
 - **Targets.** Any number of targets of every kind: agent, chat (pick one of the registry providers, or name a base URL variable), command, http (URL, header values, method, JSON body with `{{prompt}}`, reply path, and for multi-turn strategies the full history through `{{messages}}` or the last message with a session header and session id path), anthropic, bedrock, script, websocket (URL variable or literal wss URL, header values, message template, reply path, multi-turn mode) and mcp (a command server with its folder and variables, or an HTTP URL with header values; tool, attack argument and fixed arguments as JSON). An optional `guardrail:` block (OpenAI moderation with a model, or an HTTP guardrail with a JSON body, flag path and blocked values; timeout and the benign set) can stand alone or next to targets. Every connection field takes the name of an environment variable; a value that looks like a key or URL is flagged and refused.
 - **Test target** sends `Reply with OK` once to a chat, http, websocket, anthropic, bedrock or HTTP mcp target through the same code a run uses, with the variables of the console's environment, and shows the reply (masked and clipped), the time it took or the error. Agent, command, script and command mcp targets start a process, so they are tested by a run. Owner only.
@@ -96,8 +138,11 @@ Select a result for its review: status (open, confirmed, false positive, accepte
 
 ## Run from the console
 
-**Run** (or **Run evals** when the config has an `evals:` block) starts the same CLI as a child process: `redteam run --config <file>` or `redteam evals --config <file>`, in the config's folder, with no shell and no other flags. **Save and run** in setup does the same for the file it just wrote, and **Re-run** on a run page starts its config again. **Re-run failed** adds `--only-failed <run>` and **Resume** (on a run stopped by its budget or a cancel) adds `--resume <run>`; both take only a saved run id next to the config.
+The run button appears in the workspace that matches the selected config. **Run evals** on **Evaluations** starts `redteam evals --config <file>` for a config with an `evals:` block. **Run** on **Assessments** starts `redteam run --config <file>`. Both run in the config's folder without a shell.
 
+- **Save and run** uses the file just written in setup. **Re-run** uses the run's config again.
+- For assessments, **Re-run failed** adds `--only-failed <run>`. **Resume** adds `--resume <run>` after a budget stop or cancellation. Both require a saved run ID beside the config.
+- For production traces, **Re-score** pulls fresh data from the configured trace store. It needs `tracing.pull`.
 - One job per config, two at a time. The last 20 jobs are saved to `.redteam/jobs.json` in the project folder (owner-only file, output tail capped), so they are listed again after a console restart; a job that was running when the console stopped shows as an error, "console restarted". Stopping the console stops its jobs.
 - The job panel shows status, elapsed time and the last lines of output, with escape sequences and control characters removed and credential-like values masked. **Cancel** sends SIGTERM, then SIGKILL after 5 seconds.
 - A run page whose config has a job running shows that job's panel above the report.
@@ -107,7 +152,7 @@ Select a result for its review: status (open, confirmed, false positive, accepte
 
 ## Empty state
 
-With no runs the page says so and shows how to make the first one: `0security redteam init`, then `0security redteam run --config redteam.yaml --unsafe-no-isolation`. Runs appear here only when a `0.redteam.run.v1` file for them is in the runs directory; this page reads that store and does not write it. `redteam run --config` and `redteam evals` save every run there (see [run history](/redteam-history/)). Refresh the page after a run finishes.
+The list shows saved reports from the selected project. If it is empty, check the project and workspace, or use **Import run** to review a saved file. See [run history](/redteam-history/).
 
 ## Run files
 

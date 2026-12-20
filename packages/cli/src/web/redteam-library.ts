@@ -93,18 +93,20 @@ function datasetOf(evals: Record<string, unknown> | undefined, run: RunView): { 
   return { hash: hashOf("case-ids", cases.join("\n")), sources: [], cases };
 }
 
-/** Reads one file as an eval run, or says why not; attack runs are `undefined` (skipped without a note). */
+/** Reads one file as an eval run, or says why not; attack runs and production trace runs are `undefined` (skipped without a note). */
 function readEval(dir: string, id: string): { run: RunView; file: Record<string, unknown> } | { error: string } | undefined {
   const check = checkFile(dir, id);
   if (!check.ok) return { error: check.reason };
   let text: string; let file: unknown;
   try { text = readFileSync(check.path, "utf8"); file = JSON.parse(text); } catch { return { error: "not JSON" }; }
   if (!isObject(file) || file["kind"] !== "eval") return undefined;
+  // Production trace runs hold one case per live trace, not test content, so they are not prompts or datasets.
+  if (isObject(file["tags"]) && file["tags"]["source"] === "production-traces") return undefined;
   try { return { run: parseRun(text, id), file }; } catch (error) { return { error: error instanceof Error ? error.message : "unreadable" }; }
 }
 
 /** The library of the runs directory. Runs are read newest first; an unreadable directory is an empty library. */
-export function buildLibrary(dir: string): Library {
+export function buildLibrary(dir: string, visible?: (run: RunView) => boolean): Library {
   const empty: Library = { prompts: [], datasets: [], runs: 0, skipped: [], truncated: false };
   let names: string[];
   try { names = readdirSync(dir); } catch { return empty; }
@@ -116,8 +118,9 @@ export function buildLibrary(dir: string): Library {
   for (const id of ids.slice(0, LIMITS.runs)) {
     const read = readEval(dir, id);
     if (!read) continue;
-    if ("error" in read) { library.skipped.push({ id, reason: read.error }); continue; }
+    if ("error" in read) { if (!visible) library.skipped.push({ id, reason: read.error }); continue; }
     const { run, file } = read;
+    if (visible && !visible(run)) continue;
     const cells = run.matrix?.cells ?? [];
     library.runs++;
     const evals = evalsOf(file); const known = templates(evals);

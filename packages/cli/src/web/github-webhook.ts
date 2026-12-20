@@ -12,10 +12,10 @@
 // launches anything itself: it asks the same routine the poller uses to check that trigger now, so draft, fork,
 // closed, comment and baseline rules and the per-PR head-SHA cursor stay identical and one head SHA launches once.
 // Audit events carry a reason and counts, never payload content, headers, the secret or the signature.
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
+import { AsyncWebhookSecretStore, authStateKey, type CounterStore, type WebhookDeliveryStore, type WebhookSecretBackend } from "@0/engine/storage";
 import { audit } from "./audit.js";
 import { json } from "./dashboard-http.js";
 import { GITHUB_EVENT_ALLOWLIST, parseGithubWebhook, type GithubEvent } from "./sentinel-github-events.js";
@@ -38,57 +38,15 @@ const REPO_SHAPE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 export type DeliveryResult = "received" | "ignored" | "rejected";
 export interface DeliveryRecord { at: string; result: DeliveryResult; event?: string; reason?: string }
 
-interface SecretFile { version: 1; current: string; createdAt: string; previous?: { secret: string; until: number } }
+/** The per-instance secret: 32 random bytes as hex. Never returned by an API after creation. */
+export type WebhookSecretStore = AsyncWebhookSecretStore;
 
-/** The per-instance secret: 32 random bytes as hex in a 0600 file. Never returned by an API after creation. */
-export class WebhookSecretStore {
-  readonly path: string;
-  constructor(stateDir: string, private readonly now: () => number = Date.now, fileName = "github-webhook-secret.json") { this.path = join(stateDir, fileName); }
+/** The GitHub secret name in the backend, the same file name the single-node server has always used. */
+export const GITHUB_WEBHOOK_SECRET_NAME = "github-webhook-secret.json";
 
-  private read(): SecretFile | undefined {
-    if (!existsSync(this.path)) return undefined;
-    try {
-      const parsed = JSON.parse(readFileSync(this.path, "utf8")) as Partial<SecretFile>;
-      if (parsed.version !== 1 || typeof parsed.current !== "string" || !/^[0-9a-f]{64}$/.test(parsed.current)) return undefined;
-      const previous = parsed.previous && typeof parsed.previous.secret === "string" && /^[0-9a-f]{64}$/.test(parsed.previous.secret) && typeof parsed.previous.until === "number" ? parsed.previous : undefined;
-      return { version: 1, current: parsed.current, createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : new Date(0).toISOString(), ...(previous ? { previous } : {}) };
-    } catch { return undefined; }
-  }
-  private write(file: SecretFile): void {
-    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
-    const temp = `${this.path}.${process.pid}.tmp`;
-    writeFileSync(temp, `${JSON.stringify(file)}\n`, { mode: 0o600 });
-    chmodSync(temp, 0o600);
-    renameSync(temp, this.path);
-  }
-
-  get configured(): boolean { return this.read() !== undefined; }
-  status(): { configured: boolean; createdAt?: string; graceUntil?: string } {
-    const file = this.read();
-    if (!file) return { configured: false };
-    const grace = file.previous && file.previous.until > this.now() ? { graceUntil: new Date(file.previous.until).toISOString() } : {};
-    return { configured: true, createdAt: file.createdAt, ...grace };
-  }
-  /** First enable. Returns the secret for one-time display, or undefined when one already exists. */
-  create(): string | undefined {
-    if (this.read()) return undefined;
-    const secret = randomBytes(32).toString("hex");
-    this.write({ version: 1, current: secret, createdAt: new Date(this.now()).toISOString() });
-    return secret;
-  }
-  /** New secret; the old one stays valid for the grace window so GitHub can be updated without dropping deliveries. */
-  rotate(): string {
-    const existing = this.read();
-    const secret = randomBytes(32).toString("hex");
-    this.write({ version: 1, current: secret, createdAt: new Date(this.now()).toISOString(), ...(existing ? { previous: { secret: existing.current, until: this.now() + WEBHOOK_ROTATION_GRACE_MS } } : {}) });
-    return secret;
-  }
-  /** Secrets that currently verify, newest first. */
-  active(): string[] {
-    const file = this.read();
-    if (!file) return [];
-    return file.previous && file.previous.until > this.now() ? [file.current, file.previous.secret] : [file.current];
-  }
+/** The GitHub webhook secret over any backend. The name is fixed, so the file store and a shared database agree. */
+export function githubWebhookSecrets(backend: WebhookSecretBackend, now: () => number = Date.now): AsyncWebhookSecretStore {
+  return new AsyncWebhookSecretStore(backend, GITHUB_WEBHOOK_SECRET_NAME, now);
 }
 
 /** True when `header` is a well-formed `sha256=<hex>` value that matches the HMAC of the raw body under any candidate secret. Every candidate is evaluated. */
@@ -122,6 +80,26 @@ export class DeliveryDedupe {
   get size(): number { return this.seen.size; }
 }
 
+/**
+ * Delivery ids claimed once. One server keeps them in memory; with a shared database (several replicas) the claim is
+ * also an insert-once row there, so a delivery that reaches two replicas, or reaches one again, starts work once.
+ */
+export class DeliveryClaims {
+  constructor(private readonly memory: DeliveryDedupe, private readonly shared?: WebhookDeliveryStore, private readonly ttlMs = DELIVERY_TTL_MS) {}
+  /** True when the key is new. Throws when the shared database cannot be reached; the caller answers 503 so the sender retries. */
+  async claim(key: string): Promise<boolean> {
+    if (!this.memory.claim(key)) return false;
+    if (!this.shared) return true;
+    try { return await this.shared.claim(key, this.ttlMs); }
+    catch (error) { this.memory.release(key); throw error; }
+  }
+  /** Forgets a key so a retry of a delivery that was not acted on is accepted. */
+  async release(key: string): Promise<void> {
+    this.memory.release(key);
+    await this.shared?.release(key).catch(() => undefined);
+  }
+}
+
 export class WindowCounter {
   private hits: number[] = [];
   constructor(private readonly limit: number, private readonly windowMs: number) {}
@@ -133,14 +111,45 @@ export class WindowCounter {
   idle(t: number): boolean { return this.hits.length === 0 || t - this.hits[this.hits.length - 1]! >= this.windowMs; }
 }
 
+/** Expired shared windows are removed on every this-many takes. */
+const SHARED_WINDOW_PRUNE_EVERY = 200;
+
+/**
+ * The webhook rate limits across replicas (docs/design/ha-server.md, Phase 5). Each replica keeps its own sliding
+ * window as before; with a shared database a request must also fit a one-minute window counted in the database, so
+ * the limits hold for all replicas together, not once per replica. Client addresses are stored hashed. When the
+ * database cannot be reached the replica's own window still applies.
+ */
+export class SharedRateWindows {
+  #takes = 0;
+  constructor(private readonly store: CounterStore, private readonly route: "github" | "signed", private readonly windowMs = 60_000) {}
+  /** True when the request fits. `scope` picks the per-client or the route-wide window; `client` is ignored for the latter. */
+  async take(scope: "source" | "global", client: string, limit: number, t: number): Promise<boolean> {
+    const kind = scope === "source" ? "webhook-source" : "webhook-global";
+    const key = scope === "source" ? `${this.route}:${authStateKey(client)}` : this.route;
+    if (++this.#takes % SHARED_WINDOW_PRUNE_EVERY === 0) {
+      try { await this.store.deleteEnded("webhook-source", t); await this.store.deleteEnded("webhook-global", t); } catch { /* pruned on a later take */ }
+    }
+    let allowed = true;
+    try {
+      await this.store.update(kind, key, row => {
+        if (!row || row.windowEnd <= t) { allowed = true; return { count: 1, windowEnd: t + this.windowMs, lockedUntil: 0 }; }
+        allowed = row.count < limit;
+        return allowed ? { ...row, count: row.count + 1 } : row;
+      });
+    } catch { return true; /* the replica's own window already applied */ }
+    return allowed;
+  }
+}
+
 export interface WebhookTarget { id: string }
 export interface WebhookDispatcher {
   /** Enabled `github-pr` triggers for this repository and base branch (matching is case-insensitive on the repository). */
-  targets(repo: string, baseBranch: string): WebhookTarget[];
+  targets(repo: string, baseBranch: string): WebhookTarget[] | Promise<WebhookTarget[]>;
   /** The poller's own check routine for one trigger. Resolves false when the trigger is off or busy. */
   check(triggerId: string): Promise<boolean>;
   /** Enabled `release` and `check-completed` triggers this event belongs to (repository allowlist and trigger filters). */
-  eventTargets?(event: GithubEvent): WebhookTarget[];
+  eventTargets?(event: GithubEvent): WebhookTarget[] | Promise<WebhookTarget[]>;
   /** Start one trigger's run for this event, through the same gates and idempotency key the poller uses. Resolves false when the trigger is off or busy. */
   deliver?(triggerId: string, event: GithubEvent): Promise<boolean>;
 }
@@ -152,6 +161,10 @@ export interface WebhookOptions {
   sourceLimitPerMinute?: number;
   globalLimitPerMinute?: number;
   maxBodyBytes?: number;
+  /** Shared delivery claims when several replicas serve this route. */
+  deliveries?: WebhookDeliveryStore;
+  /** Shared rate windows when several replicas serve this route. */
+  rates?: CounterStore;
 }
 
 const reply = (res: ServerResponse, status: number, body: Record<string, unknown> = {}): void => { json(res, status, body); };
@@ -160,10 +173,12 @@ export class GitHubWebhookReceiver {
   readonly secrets: WebhookSecretStore;
   private readonly dispatcher: WebhookOptions["dispatcher"];
   private readonly now: () => number;
-  private readonly dedupe: DeliveryDedupe;
+  private readonly dedupe: DeliveryClaims;
   private readonly sources = new Map<string, WindowCounter>();
   private readonly global: WindowCounter;
   private readonly sourceLimit: number;
+  private readonly globalLimit: number;
+  private readonly shared: SharedRateWindows | undefined;
   private readonly maxBody: number;
   private readonly history: DeliveryRecord[] = [];
   private readonly pending = new Set<Promise<void>>();
@@ -171,9 +186,11 @@ export class GitHubWebhookReceiver {
 
   constructor(options: WebhookOptions) {
     this.secrets = options.secrets; this.dispatcher = options.dispatcher; this.now = options.now ?? Date.now;
-    this.dedupe = new DeliveryDedupe(this.now);
+    this.dedupe = new DeliveryClaims(new DeliveryDedupe(this.now), options.deliveries);
     this.sourceLimit = options.sourceLimitPerMinute ?? SOURCE_LIMIT_PER_MINUTE;
-    this.global = new WindowCounter(options.globalLimitPerMinute ?? GLOBAL_LIMIT_PER_MINUTE, 60_000);
+    this.globalLimit = options.globalLimitPerMinute ?? GLOBAL_LIMIT_PER_MINUTE;
+    this.global = new WindowCounter(this.globalLimit, 60_000);
+    this.shared = options.rates ? new SharedRateWindows(options.rates, "github") : undefined;
     this.maxBody = options.maxBodyBytes ?? WEBHOOK_MAX_BODY_BYTES;
   }
 
@@ -181,9 +198,9 @@ export class GitHubWebhookReceiver {
   async settled(): Promise<void> { while (this.pending.size) await Promise.allSettled([...this.pending]); }
 
   /** Metadata only: no secret, no payload, no delivery ids. */
-  status(): { configured: boolean; createdAt?: string; graceUntil?: string; lastDeliveryAt?: string; lastResult?: DeliveryResult; lastReason?: string; deliveries: DeliveryRecord[] } {
+  async status(): Promise<{ configured: boolean; createdAt?: string; graceUntil?: string; lastDeliveryAt?: string; lastResult?: DeliveryResult; lastReason?: string; deliveries: DeliveryRecord[] }> {
     const last = this.history[0];
-    return { ...this.secrets.status(), ...(last ? { lastDeliveryAt: last.at, lastResult: last.result, ...(last.reason ? { lastReason: last.reason } : {}) } : {}), deliveries: this.history.slice(0, 5).map(item => ({ ...item })) };
+    return { ...await this.secrets.status(), ...(last ? { lastDeliveryAt: last.at, lastResult: last.result, ...(last.reason ? { lastReason: last.reason } : {}) } : {}), deliveries: this.history.slice(0, 5).map(item => ({ ...item })) };
   }
 
   private record(result: DeliveryResult, client: string, event: string | undefined, reason?: string): void {
@@ -210,10 +227,10 @@ export class GitHubWebhookReceiver {
 
   /** `client` is the already-resolved peer address (rightmost untrusted forwarded hop when behind a trusted proxy). */
   async handle(req: IncomingMessage, res: ServerResponse, client: string): Promise<void> {
-    if (!this.secrets.configured) { reply(res, 404, { error: "Not found." }); return; }
+    if (!(await this.secrets.configured())) { reply(res, 404, { error: "Not found." }); return; }
     if (req.method !== "POST") { res.setHeader("Allow", "POST"); reply(res, 405, { error: "Use POST." }); return; }
     const t = this.now();
-    if (!this.sourceAllowed(client, t)) {
+    if (!this.sourceAllowed(client, t) || (this.shared && !await this.shared.take("source", client, this.sourceLimit, t))) {
       if (t - this.lastRateAudit > 10_000) { this.lastRateAudit = t; this.record("rejected", client, undefined, "rate_limited_source"); }
       res.setHeader("Retry-After", "60"); reply(res, 429, {}); return;
     }
@@ -236,25 +253,30 @@ export class GitHubWebhookReceiver {
     }
     const eventHeader = typeof req.headers["x-github-event"] === "string" ? req.headers["x-github-event"].slice(0, 40) : undefined;
     // Verification happens on the raw bytes, before the body is parsed or any header is believed.
-    if (!verifySignature(raw, signature, this.secrets.active())) { this.reject(res, 401, client, undefined, "invalid_signature"); return; }
-    if (!this.global.take(this.now())) { res.setHeader("Retry-After", "60"); this.record("rejected", client, undefined, "rate_limited_global"); reply(res, 429, {}); return; }
+    if (!verifySignature(raw, signature, await this.secrets.active())) { this.reject(res, 401, client, undefined, "invalid_signature"); return; }
+    if (!this.global.take(this.now()) || (this.shared && !await this.shared.take("global", client, this.globalLimit, this.now()))) { res.setHeader("Retry-After", "60"); this.record("rejected", client, undefined, "rate_limited_global"); reply(res, 429, {}); return; }
 
     const event = eventHeader && /^[a-z_]{1,40}$/.test(eventHeader) ? eventHeader : undefined;
     const delivery = req.headers["x-github-delivery"];
     if (typeof delivery !== "string" || !DELIVERY_SHAPE.test(delivery)) { this.reject(res, 400, client, event, "delivery_id", { error: "Bad request." }); return; }
     // The delivery id is not covered by the signature: key replays on the signed bytes, so a captured delivery sent
     // again under a fresh X-GitHub-Delivery is still a duplicate. GitHub's own redelivery resends the same body.
-    if (!this.dedupe.claim(`signed-${createHash("sha256").update(raw).digest("hex")}`)) { this.ignore(res, client, event, "duplicate_delivery"); return; }
+    let fresh: boolean;
+    try { fresh = await this.dedupe.claim(`signed-${createHash("sha256").update(raw).digest("hex")}`); }
+    catch { this.record("rejected", client, event, "dedupe_unavailable"); reply(res, 503, { error: "Not available." }); return; }
+    if (!fresh) { this.ignore(res, client, event, "duplicate_delivery"); return; }
     if (event === "ping") { this.record("received", client, "ping"); reply(res, 202, { ok: true }); return; }
     if (event !== "pull_request" && !(event && GITHUB_EVENT_ALLOWLIST.has(event))) { this.ignore(res, client, event, "event_not_allowed"); return; }
 
     let payload: unknown;
     try { payload = JSON.parse(raw.toString("utf8")); } catch { this.reject(res, 400, client, event, "malformed_json", { error: "Bad request." }); return; }
-    if (event !== "pull_request") { this.handleEvent(res, client, event!, payload); return; }
+    if (event !== "pull_request") { await this.handleEvent(res, client, event!, payload); return; }
     const parsed = parsePullRequestEvent(payload);
     if (!parsed.ok) { this.ignore(res, client, event, parsed.reason); return; }
     const dispatcher = this.dispatcher();
-    const targets = dispatcher?.targets(parsed.repo, parsed.base) ?? [];
+    let targets: WebhookTarget[] = [];
+    try { targets = await dispatcher?.targets(parsed.repo, parsed.base) ?? []; }
+    catch { this.record("rejected", client, event, "targets_unavailable"); reply(res, 503, { error: "Not available." }); return; }
     if (!dispatcher || targets.length === 0) { this.ignore(res, client, event, "no_matching_trigger"); return; }
 
     this.record("received", client, event, `${parsed.action}:${targets.length}`);
@@ -265,11 +287,13 @@ export class GitHubWebhookReceiver {
     this.pending.add(work);
   }
 
-  private handleEvent(res: ServerResponse, client: string, event: string, payload: unknown): void {
+  private async handleEvent(res: ServerResponse, client: string, event: string, payload: unknown): Promise<void> {
     const parsed = parseGithubWebhook(event, payload);
     if (!parsed.ok) { this.ignore(res, client, event, parsed.reason); return; }
     const dispatcher = this.dispatcher();
-    const targets = dispatcher?.eventTargets?.(parsed.event) ?? [];
+    let targets: WebhookTarget[] = [];
+    try { targets = await dispatcher?.eventTargets?.(parsed.event) ?? []; }
+    catch { this.record("rejected", client, event, "targets_unavailable"); reply(res, 503, { error: "Not available." }); return; }
     if (!dispatcher?.deliver || targets.length === 0) { this.ignore(res, client, event, "no_matching_trigger"); return; }
     const deliver = dispatcher.deliver.bind(dispatcher);
     this.record("received", client, event, `${parsed.event.kind}:${targets.length}`);
@@ -327,7 +351,7 @@ export function parsePullRequestEvent(payload: unknown): ParsedEvent {
 export interface WebhookConsoleContext {
   receiver?: GitHubWebhookReceiver; payloadUrl?: string;
   /** Signed webhook triggers (server mode): per-trigger secrets and a check that the id is a webhook trigger. */
-  signed?: { secrets: { rotate(triggerId: string): string; status(triggerId: string): { configured: boolean; createdAt?: string; graceUntil?: string } }; isWebhookTrigger(triggerId: string): boolean; baseUrl?: string };
+  signed?: { secrets: { rotate(triggerId: string): Promise<string>; status(triggerId: string): Promise<{ configured: boolean; createdAt?: string; graceUntil?: string }> }; isWebhookTrigger(triggerId: string): boolean | Promise<boolean>; baseUrl?: string };
 }
 const SIGNED_SECRET_PATH = /^github\/webhook\/triggers\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/secret$/;
 
@@ -335,33 +359,33 @@ const SIGNED_SECRET_PATH = /^github\/webhook\/triggers\/([0-9a-f]{8}-[0-9a-f]{4}
  * Settings and CLI surface under /api/console/github/webhook (browser control token, owner in team mode, never the engine
  * bearer for mutations). The secret is returned exactly once, by create and rotate, and by nothing else.
  */
-export function handleWebhookConsoleRequest(path: string, method: string, context: WebhookConsoleContext): { status: number; data: unknown } | null {
+export async function handleWebhookConsoleRequest(path: string, method: string, context: WebhookConsoleContext): Promise<{ status: number; data: unknown } | null> {
   const signedMatch = SIGNED_SECRET_PATH.exec(path);
   if (signedMatch) {
     const triggerId = signedMatch[1]!;
     const signed = context.signed;
     if (!signed) return { status: 409, data: { error: "Signed webhooks need server mode." } };
-    if (method === "GET") return signed.isWebhookTrigger(triggerId) ? { status: 200, data: { webhook: { path: `/api/webhooks/trigger/${triggerId}`, ...(signed.baseUrl ? { url: new URL(`/api/webhooks/trigger/${triggerId}`, signed.baseUrl).toString() } : {}), ...signed.secrets.status(triggerId) } } } : { status: 404, data: { error: "Not found." } };
+    if (method === "GET") return await signed.isWebhookTrigger(triggerId) ? { status: 200, data: { webhook: { path: `/api/webhooks/trigger/${triggerId}`, ...(signed.baseUrl ? { url: new URL(`/api/webhooks/trigger/${triggerId}`, signed.baseUrl).toString() } : {}), ...await signed.secrets.status(triggerId) } } } : { status: 404, data: { error: "Not found." } };
     if (method !== "POST") return { status: 405, data: { error: "Use GET or POST." } };
-    if (!signed.isWebhookTrigger(triggerId)) return { status: 404, data: { error: "Not found." } };
+    if (!await signed.isWebhookTrigger(triggerId)) return { status: 404, data: { error: "Not found." } };
     // Creating the first secret and rotating are the same call: the secret is returned once and never again.
-    const secret = signed.secrets.rotate(triggerId);
-    return { status: 200, data: { secret, graceSeconds: WEBHOOK_ROTATION_GRACE_MS / 1000, webhook: { path: `/api/webhooks/trigger/${triggerId}`, ...(signed.baseUrl ? { url: new URL(`/api/webhooks/trigger/${triggerId}`, signed.baseUrl).toString() } : {}), ...signed.secrets.status(triggerId) } } };
+    const secret = await signed.secrets.rotate(triggerId);
+    return { status: 200, data: { secret, graceSeconds: WEBHOOK_ROTATION_GRACE_MS / 1000, webhook: { path: `/api/webhooks/trigger/${triggerId}`, ...(signed.baseUrl ? { url: new URL(`/api/webhooks/trigger/${triggerId}`, signed.baseUrl).toString() } : {}), ...await signed.secrets.status(triggerId) } } };
   }
   if (path !== "github/webhook" && path !== "github/webhook/secret" && path !== "github/webhook/secret/rotate") return null;
   const { receiver } = context;
   if (!receiver) return path === "github/webhook" && method === "GET" ? { status: 200, data: { webhook: { serverMode: false } } } : { status: 404, data: { error: "Not found." } };
-  const view = () => ({
-    serverMode: true, ...receiver.status(), path: GITHUB_WEBHOOK_PATH, contentType: "application/json", events: ["Pull requests", "Releases", "Pushes (tags)", "Check runs", "Check suites"],
+  const view = async () => ({
+    serverMode: true, ...await receiver.status(), path: GITHUB_WEBHOOK_PATH, contentType: "application/json", events: ["Pull requests", "Releases", "Pushes (tags)", "Check runs", "Check suites"],
     ...(context.payloadUrl ? { payloadUrl: context.payloadUrl } : {}),
   });
-  if (path === "github/webhook") return method === "GET" ? { status: 200, data: { webhook: view() } } : { status: 405, data: { error: "Use GET." } };
+  if (path === "github/webhook") return method === "GET" ? { status: 200, data: { webhook: await view() } } : { status: 405, data: { error: "Use GET." } };
   if (method !== "POST") return { status: 405, data: { error: "Use POST." } };
   if (path === "github/webhook/secret") {
-    const secret = receiver.secrets.create();
+    const secret = await receiver.secrets.create();
     if (!secret) return { status: 409, data: { error: "A webhook secret already exists. Rotate it to get a new one." } };
-    return { status: 201, data: { secret, webhook: view() } };
+    return { status: 201, data: { secret, webhook: await view() } };
   }
-  const secret = receiver.secrets.rotate();
-  return { status: 200, data: { secret, graceSeconds: WEBHOOK_ROTATION_GRACE_MS / 1000, webhook: view() } };
+  const secret = await receiver.secrets.rotate();
+  return { status: 200, data: { secret, graceSeconds: WEBHOOK_ROTATION_GRACE_MS / 1000, webhook: await view() } };
 }

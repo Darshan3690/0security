@@ -58,7 +58,7 @@ export function RedteamSetupPage() {
   const [pendingExample, setPendingExample] = useState<ExampleOption | null>(null);
 
   useEffect(() => {
-    if (!loaded.data) return;
+    if (!loaded.data?.form) return;
     setForm(withDefaults(loaded.data.form));
     setOutput(loaded.data.output);
   }, [loaded.data]);
@@ -77,7 +77,7 @@ export function RedteamSetupPage() {
       onSuccess: result => {
         setConfirmReplace(false); setSaved({ ...result, output: target });
         // Save and run: start the new config, then watch it on the runs page.
-        if (run) void job.run(target, form.evals ? "evals" : "run").then(started => { if (started) navigate(withConfig("/redteam", target)); });
+        if (run) void job.run(target, form.evals ? "evals" : "run").then(started => { if (started) navigate(withConfig(form.evals ? "/redteam" : "/redteam/security", target)); });
       },
       onError: error => { if (error instanceof ApiError && error.status === 409) setConfirmReplace(true); },
     });
@@ -89,10 +89,12 @@ export function RedteamSetupPage() {
 
   if (options.isLoading || loaded.isLoading) return <LoadingState label="Loading setup" variant="form" />;
   if (options.error || !options.data) return options.error ? <ErrorState error={options.error} onRetry={() => void options.refetch()} /> : null;
-  if (evaluation && config && !loaded.data?.form.evals) return <p role="alert">Could not load evaluation cases. <Link className="underline" to={withConfig("/redteam", config)}>Back to runs</Link></p>;
+  if (evaluation && config && !loaded.data?.form?.evals) return <p role="alert">Could not load evaluation cases. <Link className="underline" to={withConfig("/redteam", config)}>Back to runs</Link></p>;
   const data = options.data;
   const index = steps.findIndex(item => item.id === step);
-  const runCommand = saved ? `0security redteam ${form.evals ? "evals" : "run"} --config ${saved.output}` : "";
+  const outputArg = saved && !/^[a-zA-Z0-9_./-]+$/.test(saved.output)
+    ? "'" + saved.output.replaceAll("'", "'\\''") + "'" : saved?.output;
+  const runCommand = saved ? `${form.evals ? "0 test" : "0security redteam run"} --config ${outputArg}` : "";
 
   return <>
     <PageHeader title={evaluation ? config ? "Edit evaluation" : "New evaluation" : "Red teaming setup"} summary={evaluation ? "Define prompts, expected responses and the targets to compare." : undefined} actions={!evaluation && data.examples?.length ? <DropdownMenu>
@@ -101,6 +103,7 @@ export function RedteamSetupPage() {
         <span className="flex flex-col"><span>{example.title}</span><span className="max-w-72 text-xs text-muted-foreground-2">{example.description}</span></span>
       </DropdownMenu.Item>)}</DropdownMenu.Content>
     </DropdownMenu> : undefined} />
+    {loaded.data?.note ? <p role="status" className="mb-4 rounded-(--radius-control) border-[0.5px] border-border-1 bg-secondary/60 p-3 text-sm text-muted-foreground-1">{loaded.data.note}</p> : null}
     {loaded.error ? <div role="alert" className="mb-4 rounded-(--radius-control) border-[0.5px] border-destructive/40 bg-destructive/5 p-3 text-sm whitespace-pre-wrap break-words text-destructive">{errorText(loaded.error, "Could not load the config.")}</div> : null}
     <form onSubmit={onSubmit} className="flex flex-col gap-6" noValidate>
       <Tabs value={step} onValueChange={value => go(value as StepId)}>
@@ -115,7 +118,7 @@ export function RedteamSetupPage() {
           <TabsContent value="app"><AppStep form={form} options={data} set={set} /></TabsContent>
           <TabsContent value="generators"><GeneratorsStep form={form} options={data} set={set} /></TabsContent>
           <TabsContent value="strategies"><StrategiesStep form={form} options={data} set={set} /></TabsContent>
-          <TabsContent value="run">{evaluation && form.evals ? <EvalsEditor evals={form.evals} assertionTypes={data.assertionTypes} onChange={next => set("evals", next)} /> : <RunStep form={form} options={data} set={set} />}</TabsContent>
+          <TabsContent value="run">{evaluation && form.evals ? <EvalsEditor evals={form.evals} options={data} onChange={next => set("evals", next)} /> : <RunStep form={form} options={data} set={set} />}</TabsContent>
           <TabsContent value="review">{evaluation && form.evals ? <div className="space-y-4 text-sm">
             <h2 className="font-medium">Evaluation summary</h2>
             <p>Prompts {form.evals.prompts.length} · Case definitions {form.evals.cases.length} · Targets {form.targets.length}</p>
@@ -137,13 +140,13 @@ export function RedteamSetupPage() {
         <Field label="Output file" className="w-72">{id => <Input id={id} className="font-mono" value={output} onChange={event => setOutput(event.target.value)} />}</Field>
         <Button type="submit" variant="accent" disabled={save.isPending}>{save.isPending ? "Saving…" : `Save ${fileName}`}</Button>
         <Button type="button" variant="secondary" disabled={save.isPending || job.pending} onClick={() => submit(false, true)}>Save and run</Button>
-        <Button type="button" variant="ghost" render={<Link to={withConfig("/redteam", config)} />}>Back to runs</Button>
+        <Button type="button" variant="ghost" render={<Link to={withConfig(evaluation ? "/redteam" : "/redteam/security", config)} />}>Back to runs</Button>
       </div>
     </form>
     {saved ? <Card role="status" className="mt-6 gap-3 p-5">
       <p className="text-sm font-medium break-words">Saved <code className="font-mono text-xs">{saved.path}</code></p>
       <div className="flex items-start gap-2"><TextBlock className="flex-1">{runCommand}</TextBlock><CopyButton text={runCommand} label="command" /></div>
-      <div><Button variant="secondary" size="sm" render={<Link to={withConfig("/redteam", saved.output === "redteam.yaml" ? config : saved.output)} />}>Go to runs</Button></div>
+      <div><Button variant="secondary" size="sm" render={<Link to={withConfig(evaluation ? "/redteam" : "/redteam/security", saved.output === "redteam.yaml" ? config : saved.output)} />}>Go to runs</Button></div>
     </Card> : null}
     <ConfirmDialog open={confirmReplace} onOpenChange={open => { if (!save.isPending) setConfirmReplace(open); }} title="Replace the existing file?"
       description={`${output.trim() || "redteam.yaml"} already exists. Replace it?`}

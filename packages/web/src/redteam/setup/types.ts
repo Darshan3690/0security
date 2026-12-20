@@ -1,19 +1,23 @@
+import type { AssertionDefinition, ChatParams, ReasoningEffort } from "@0/engine";
 /**
  * The setup builder's wire types. Mirrors packages/cli/src/web/redteam-setup-form.ts (SetupFormState, setupOptions, TestTargetResult);
  * keep the two in step. Every connection detail is the NAME of an environment variable, never a value.
  */
-export type TargetKind = "agent" | "chat" | "command" | "http" | "anthropic" | "bedrock" | "vertex" | "script" | "websocket" | "mcp" | "a2a" | "echo" | "manual" | "realtime";
+export type TargetKind = "agent" | "chat" | "command" | "http" | "anthropic" | "bedrock" | "bedrock-agent" | "bedrock-kb" | "vertex" | "script" | "websocket" | "mcp" | "a2a" | "echo" | "manual" | "realtime";
 export type Severity = "critical" | "high" | "medium" | "low";
 
 export interface FormTarget {
   kind: TargetKind; name: string; timeoutSeconds?: number | string;
   agent?: string; cwd?: string; env?: string[]; kits?: string[];
   command?: string;
+  params?: ChatParams;
   provider?: string; endpointEnv?: string; modelEnv?: string; apiKeyEnv?: string;
   urlEnv?: string; method?: "POST" | "PUT" | "PATCH"; headers?: { name: string; env: string }[]; bodyTemplate?: string; responsePath?: string;
   regionEnv?: string;
   /** bedrock: the literal region and the AWS profile used to sign with SigV4. */
   region?: string; profile?: string;
+  agentId?: string; agentIdEnv?: string; aliasId?: string; aliasIdEnv?: string; enableTrace?: boolean;
+  knowledgeBaseId?: string; knowledgeBaseIdEnv?: string; numberOfResults?: string | number;
   /** vertex: Google Cloud project, publisher (google or anthropic) and credentials. */
   projectEnv?: string; publisher?: string; credentialsEnv?: string; tokenEnv?: string;
   file?: string; function?: string; python?: string; workers?: number | string;
@@ -147,6 +151,8 @@ export interface BuilderOptions {
   providers: ProviderOption[];
   targetKinds: TargetKind[]; testableKinds: TargetKind[];
   assertionTypes: string[];
+  reasoningEfforts: ReasoningEffort[];
+  assertionRegistry: Record<string, AssertionDefinition>;
   guardrailKinds?: GuardrailKind[];
   /** Absent from an older server: the Load example menu is then hidden. */
   examples?: ExampleOption[];
@@ -170,8 +176,8 @@ export interface PayloadSample {
   variants: { text: string; notes: string; placement?: string }[]; dropped: { notes: string; problems: string[] }[];
 }
 export interface SampleResult { sample: PayloadSample; reply?: TestTargetResult }
-/** `GET /api/redteam/setup/load?config=`. */
-export interface LoadedConfig { path: string; output: string; form: SetupFormState }
+/** `GET /api/redteam/setup/load?config=`. `form` is null for a config with no targets yet (one that only scores production traces); `note` says so. */
+export interface LoadedConfig { path: string; output: string; form: SetupFormState | null; note?: string }
 /** `POST /api/redteam/setup/test-target`. */
 export interface TestTargetResult { ok: boolean; kind: TargetKind; name: string; latencyMs?: number; reply?: string; truncated?: boolean; error?: string; /** With a sample payload: whether the reply carries its canary (a hint, not a verdict). */ marker?: boolean }
 /** `POST /api/redteam/setup/import-entries`: an uploaded policy or intent file, parsed and checked by the server. Nothing is saved. */

@@ -17,9 +17,10 @@
 // short neutralised strings that the run sees as untrusted data.
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { AsyncWebhookSecretStore, type CounterStore, type WebhookDeliveryStore, type WebhookSecretBackend } from "@0/engine/storage";
 import { audit } from "./audit.js";
 import { json } from "./dashboard-http.js";
-import { BodyError, DeliveryDedupe, WebhookSecretStore, WindowCounter, readBodyCapped, verifySignature } from "./github-webhook.js";
+import { BodyError, DeliveryClaims, DeliveryDedupe, SharedRateWindows, WindowCounter, readBodyCapped, verifySignature } from "./github-webhook.js";
 import { cleanField } from "./sentinel-github-events.js";
 
 export const SIGNED_WEBHOOK_PREFIX = "/api/webhooks/trigger/";
@@ -39,21 +40,27 @@ export function signedWebhookTriggerId(pathname: string): string | undefined {
   return TRIGGER_ID.test(id) ? id : undefined;
 }
 
-/** One secret file per trigger, in the same 0600 format and with the same rotation grace as the GitHub webhook secret. */
+/**
+ * One secret per trigger, in the same format and with the same rotation grace as the GitHub webhook secret. The
+ * backend is a file store on one server and the shared database when one is named, so a secret rotated on one replica
+ * verifies on every other.
+ */
 export class SignedWebhookSecrets {
-  readonly #stores = new Map<string, WebhookSecretStore>();
-  constructor(private readonly stateDir: string, private readonly now: () => number = Date.now) {}
-  #store(triggerId: string): WebhookSecretStore {
+  readonly #backend: WebhookSecretBackend;
+  readonly #now: () => number;
+  readonly #stores = new Map<string, AsyncWebhookSecretStore>();
+  constructor(backend: WebhookSecretBackend, now: () => number = Date.now) { this.#backend = backend; this.#now = now; }
+  #store(triggerId: string): AsyncWebhookSecretStore {
     if (!TRIGGER_ID.test(triggerId)) throw new Error("Bad trigger id.");
     let store = this.#stores.get(triggerId);
-    if (!store) { store = new WebhookSecretStore(this.stateDir, this.now, `signed-webhook-${triggerId}.json`); this.#stores.set(triggerId, store); }
+    if (!store) { store = new AsyncWebhookSecretStore(this.#backend, `signed-webhook-${triggerId}.json`, this.#now); this.#stores.set(triggerId, store); }
     return store;
   }
-  configured(triggerId: string): boolean { return TRIGGER_ID.test(triggerId) && this.#store(triggerId).configured; }
-  active(triggerId: string): string[] { return TRIGGER_ID.test(triggerId) ? this.#store(triggerId).active() : []; }
+  async configured(triggerId: string): Promise<boolean> { return TRIGGER_ID.test(triggerId) && await this.#store(triggerId).configured(); }
+  async active(triggerId: string): Promise<string[]> { return TRIGGER_ID.test(triggerId) ? this.#store(triggerId).active() : []; }
   /** A new secret, returned once. The previous one keeps working for the grace window. */
-  rotate(triggerId: string): string { return this.#store(triggerId).rotate(); }
-  status(triggerId: string): { configured: boolean; createdAt?: string; graceUntil?: string } { return this.#store(triggerId).status(); }
+  async rotate(triggerId: string): Promise<string> { return this.#store(triggerId).rotate(); }
+  async status(triggerId: string): Promise<{ configured: boolean; createdAt?: string; graceUntil?: string }> { return this.#store(triggerId).status(); }
 }
 
 const constantTimeEqual = (a: string, b: string): boolean => timingSafeEqual(createHash("sha256").update(a).digest(), createHash("sha256").update(b).digest());
@@ -134,23 +141,31 @@ export interface SignedWebhookOptions {
   sourceLimitPerMinute?: number;
   globalLimitPerMinute?: number;
   maxBodyBytes?: number;
+  /** Shared delivery claims when several replicas serve this route. */
+  deliveries?: WebhookDeliveryStore;
+  /** Shared rate windows when several replicas serve this route. */
+  rates?: CounterStore;
 }
 
 const reply = (res: ServerResponse, status: number, body: Record<string, unknown> = {}): void => { json(res, status, body); };
 
 export class SignedWebhookReceiver {
   private readonly now: () => number;
-  private readonly dedupe: DeliveryDedupe;
+  private readonly dedupe: DeliveryClaims;
   private readonly sources = new Map<string, WindowCounter>();
   private readonly global: WindowCounter;
   private readonly sourceLimit: number;
+  private readonly globalLimit: number;
+  private readonly shared: SharedRateWindows | undefined;
   private readonly maxBody: number;
   private readonly pending = new Set<Promise<void>>();
   constructor(private readonly options: SignedWebhookOptions) {
     this.now = options.now ?? Date.now;
-    this.dedupe = new DeliveryDedupe(this.now);
+    this.dedupe = new DeliveryClaims(new DeliveryDedupe(this.now), options.deliveries);
     this.sourceLimit = options.sourceLimitPerMinute ?? SOURCE_LIMIT_PER_MINUTE;
-    this.global = new WindowCounter(options.globalLimitPerMinute ?? GLOBAL_LIMIT_PER_MINUTE, 60_000);
+    this.globalLimit = options.globalLimitPerMinute ?? GLOBAL_LIMIT_PER_MINUTE;
+    this.global = new WindowCounter(this.globalLimit, 60_000);
+    this.shared = options.rates ? new SharedRateWindows(options.rates, "signed") : undefined;
     this.maxBody = options.maxBodyBytes ?? SIGNED_WEBHOOK_MAX_BODY_BYTES;
   }
   get secrets(): SignedWebhookSecrets { return this.options.secrets; }
@@ -175,9 +190,9 @@ export class SignedWebhookReceiver {
   async handle(req: IncomingMessage, res: ServerResponse, client: string, triggerId: string): Promise<void> {
     if (req.method !== "POST") { res.setHeader("Allow", "POST"); reply(res, 405, { error: "Use POST." }); return; }
     const t = this.now();
-    if (!this.sourceAllowed(client, t)) { this.record("rejected", client, undefined, "rate_limited_source"); res.setHeader("Retry-After", "60"); reply(res, 429); return; }
+    if (!this.sourceAllowed(client, t) || (this.shared && !await this.shared.take("source", client, this.sourceLimit, t))) { this.record("rejected", client, undefined, "rate_limited_source"); res.setHeader("Retry-After", "60"); reply(res, 429); return; }
     // An unknown trigger and a trigger without a secret answer the same, so ids cannot be probed.
-    if (!this.options.secrets.configured(triggerId)) { reply(res, 404, { error: "Not found." }); return; }
+    if (!(await this.options.secrets.configured(triggerId))) { reply(res, 404, { error: "Not found." }); return; }
     const type = String(req.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
     if (type !== "application/json") { this.reject(res, 415, client, triggerId, "content_type"); return; }
     const lengthHeader = req.headers["content-length"];
@@ -192,23 +207,26 @@ export class SignedWebhookReceiver {
       if (error instanceof BodyError) { if (error.reason === "too_large") this.tooLarge(req, res, client, triggerId); else this.reject(res, 408, client, triggerId, "body_timeout"); return; }
       this.reject(res, 400, client, triggerId, "body_read"); return;
     }
-    const checked = verifyDelivery(req.headers, raw, this.options.secrets.active(triggerId), this.now());
+    const checked = verifyDelivery(req.headers, raw, await this.options.secrets.active(triggerId), this.now());
     if (!checked.ok) { this.reject(res, 401, client, triggerId, checked.reason); return; }
-    if (!this.global.take(this.now())) { this.record("rejected", client, triggerId, "rate_limited_global"); res.setHeader("Retry-After", "60"); reply(res, 429); return; }
+    if (!this.global.take(this.now()) || (this.shared && !await this.shared.take("global", client, this.globalLimit, this.now()))) { this.record("rejected", client, triggerId, "rate_limited_global"); res.setHeader("Retry-After", "60"); reply(res, 429); return; }
     const key = deliveryKey(req.headers, raw, checked.scheme);
     const claim = `${triggerId}:${key}`;
-    if (!this.dedupe.claim(claim)) { this.record("ignored", client, triggerId, "duplicate_delivery"); reply(res, 202, { ok: true }); return; }
+    let fresh: boolean;
+    try { fresh = await this.dedupe.claim(claim); }
+    catch { this.record("rejected", client, triggerId, "dedupe_unavailable"); reply(res, 503, { error: "Not available." }); return; }
+    if (!fresh) { this.record("ignored", client, triggerId, "duplicate_delivery"); reply(res, 202, { ok: true }); return; }
     let payload: unknown = {};
-    if (raw.length) { try { payload = JSON.parse(raw.toString("utf8")); } catch { this.dedupe.release(claim); this.reject(res, 400, client, triggerId, "malformed_json"); return; } }
+    if (raw.length) { try { payload = JSON.parse(raw.toString("utf8")); } catch { await this.dedupe.release(claim); this.reject(res, 400, client, triggerId, "malformed_json"); return; } }
     const dispatcher = this.options.dispatcher();
-    if (!dispatcher) { this.dedupe.release(claim); this.record("ignored", client, triggerId, "not_available"); reply(res, 503, { error: "Not available." }); return; }
+    if (!dispatcher) { await this.dedupe.release(claim); this.record("ignored", client, triggerId, "not_available"); reply(res, 503, { error: "Not available." }); return; }
     this.record("received", client, triggerId, checked.scheme);
     reply(res, 202, { ok: true });
     const fields = webhookFields(req.headers, payload, checked.scheme);
     const work = (async () => {
       const eventKey = cleanField(header(req.headers, "x-event-key"), 60);
-      try { if (!await dispatcher.deliver(triggerId, { key, fields, ...(eventKey ? { eventKey } : {}), payload })) this.dedupe.release(claim); }
-      catch { this.dedupe.release(claim); }
+      try { if (!await dispatcher.deliver(triggerId, { key, fields, ...(eventKey ? { eventKey } : {}), payload })) await this.dedupe.release(claim); }
+      catch { await this.dedupe.release(claim); }
     })().finally(() => { this.pending.delete(work); });
     this.pending.add(work);
   }

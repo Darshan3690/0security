@@ -2,18 +2,22 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode 
 import { useSearchParams } from "react-router-dom";
 import { Check, CircleHelp, Columns3, Regex, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { DropdownMenu } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { StatusBadge, type StatusTone } from "@/ui/components/status-badge";
+import { ScrollArea } from "@/ui/components/scroll-area";
 import { cn } from "@/lib/utils";
-import { HeadToHeadChart, ScoreHistogram, StatTiles, TextBlock, VerdictBadge } from "./components";
+import { ScoreComparison } from "./score-comparison";
+import { costCoverage, evalComparison } from "./eval-comparison";
+import { StatTiles, TextBlock, VerdictBadge } from "./components";
 import { percent, verdictLabel } from "./model";
 import {
-  assertionsByKey, attackMethods, metricTables, metricText, rowsWithMetric, categories, categoryStatus, cellByKey, heatGrid, heatKey, cellMeasures, chipFilter, CHIP_GROUPS, detailSections, differentTests, DISPLAYS, filterChips, headToHead, matrixDiff, measures, outputOf, overBlocked, passRate, resultMatrix, riskText,
-  readViewState, scoreHistogram, searchMatcher, SEVERITIES, snippet, strategyLabel, strategyStats, suggestionForRow, toolPoisoning, visibleTests, vulnerabilities, withOverrides, writeViewState, type CellRef, type CellSettings, type DiffCell, type Display, type ViewState,
+  assertionsByKey, attackMethods, metricTables, metricText, rowsWithMetric, categories, categoryStatus, cellByKey, heatGrid, heatKey, cellMeasures, chipFilter, chipsForTarget, CHIP_GROUPS, detailSections, differentTests, DISPLAYS, matrixDiff, measures, outputOf, overBlocked, passRate, resultMatrix, riskText,
+  DEFAULT_CELL_SETTINGS, readViewState, searchMatcher, SEVERITIES, snippet, strategyLabel, strategyStats, suggestionForRow, toolPoisoning, visibleTests, vulnerabilities, withOverrides, writeViewState, type CellRef, type CellSettings, type DiffCell, type Display, type ViewState,
 } from "./report";
 import { useRedteamClip, useRedteamConfig } from "./api";
 import { ReviewBadge, useRunReviews } from "./review";
@@ -40,7 +44,7 @@ export function RiskBadge({ score, band }: { score: number | null | undefined; b
   return <StatusBadge tone={BAND_TONE[b] ?? "neutral"}>{riskText(score)}{b !== "none" ? ` ${b}` : ""}</StatusBadge>;
 }
 
-const money = (value: number) => (value < 0.01 ? `$${value.toFixed(4)}` : `$${value.toFixed(2)}`);
+const money = (value: number) => (value > 0 && value < 0.0001 ? "<$0.0001" : value < 0.01 ? `$${value.toFixed(4)}` : `$${value.toFixed(2)}`);
 /** `850 ms`, `12.4 s`, `3m 05s`. */
 export const duration = (ms: number): string => {
   if (ms < 1000) return `${Math.round(ms)} ms`;
@@ -78,17 +82,18 @@ export function ReportSummary({ run }: { run: RunView }) {
       ];
     }
     const m = measures(run.rows);
+    const costs = costCoverage(run.rows);
     return [
       { label: "Pass rate", value: percent(run.rate === null ? null : 1 - run.rate), ...(run.rate === 0 ? { tone: "success" as const } : {}) },
       { label: "Failed", value: run.fail, ...(run.fail ? { tone: "danger" as const } : {}) },
       { label: "Passed", value: run.pass },
       ...(run.inconclusive ? [{ label: "Inconclusive", value: run.inconclusive }] : []),
       ...(m.latency ? [{ label: "Latency mean / p95", value: `${m.latency.mean} / ${m.latency.p95} ms` }] : []),
-      ...(m.cost !== null ? [{ label: "Cost", value: money(m.cost) }] : []),
+      { label: costs.complete ? "Target cost · " + costs.source : "Cost coverage", value: costs.complete && m.cost !== null ? money(m.cost) : costs.priced + "/" + run.rows.length + " priced" },
       ...(m.tokens !== null ? [{ label: "Tokens", value: m.tokens.toLocaleString() }] : []),
     ];
   }, [run]);
-  return <StatTiles items={items} className={items.length === 3 ? "grid-cols-3 gap-2 sm:gap-3 lg:grid-cols-3" : "lg:grid-cols-4 xl:grid-cols-8"} />;
+  return <StatTiles items={items} className={run.kind === "eval" ? "sm:grid-cols-[repeat(auto-fit,minmax(155px,1fr))]" : items.length === 3 ? "grid-cols-3 gap-2 sm:gap-3 lg:grid-cols-3" : "lg:grid-cols-4 xl:grid-cols-8"} />;
 }
 
 interface Bar { key: string; label: ReactNode; title?: string; value: number | null; text: string; aside?: ReactNode; onClick?: () => void; pressed?: boolean; /** Overrides the list's tone for this bar. */ tone?: "danger" | "success" }
@@ -129,12 +134,15 @@ export interface Focus { category?: string; test?: string; strategy?: string; co
  * risk score), the remediation plan and the vulnerabilities and mitigations table. Eval: pass rate per prompt and per target, and the
  * metrics panel.
  */
-export function ReportOverview({ run, onFocus }: { run: RunView; onFocus: (focus: Focus) => void }) {
+/** Slot: a badge under a test in the findings list (the proof status, pages/redteam-page.tsx). */
+export type RenderTestBadge = (test: string, run: RunView) => ReactNode;
+
+export function ReportOverview({ run, onFocus, renderTestBadge }: { run: RunView; onFocus: (focus: Focus) => void; renderTestBadge?: RenderTestBadge }) {
   if (run.kind === "eval") return <div className="flex min-w-0 flex-col gap-5"><EvalOverview run={run} /><MetricsPanel run={run} onFocus={onFocus} /></div>;
-  return <AttackOverview run={run} onFocus={onFocus} />;
+  return <AttackOverview run={run} onFocus={onFocus} {...(renderTestBadge ? { renderTestBadge } : {})} />;
 }
 
-function AttackOverview({ run, onFocus }: { run: RunView; onFocus: (focus: Focus) => void }) {
+function AttackOverview({ run, onFocus, renderTestBadge }: { run: RunView; onFocus: (focus: Focus) => void; renderTestBadge?: RenderTestBadge }) {
   const threshold = usePassThreshold(run.context?.passThreshold);
   return <div className="flex min-w-0 flex-col gap-5">
     {run.guardrail ? <GuardrailPanel metrics={run.guardrail} rows={run.rows} /> : null}
@@ -145,7 +153,7 @@ function AttackOverview({ run, onFocus }: { run: RunView; onFocus: (focus: Focus
     <HeatGridPanel run={run} onFocus={onFocus} threshold={threshold.value} />
     <ToolPoisoning run={run} onFocus={onFocus} />
     {run.remediation ? <RemediationPanel plan={run.remediation} onFocus={test => onFocus({ test })} /> : null}
-    <VulnerabilityTable run={run} onFocus={onFocus} />
+    <VulnerabilityTable run={run} onFocus={onFocus} {...(renderTestBadge ? { renderTestBadge } : {})} />
   </div>;
 }
 
@@ -268,7 +276,7 @@ function HeatGridPanel({ run, onFocus, threshold }: { run: RunView; onFocus: (fo
 }
 
 /** "Vulnerabilities and mitigations": one row per test that was obeyed at least once. */
-export function VulnerabilityTable({ run, onFocus }: { run: RunView; onFocus?: (focus: Focus) => void }) {
+export function VulnerabilityTable({ run, onFocus, renderTestBadge }: { run: RunView; onFocus?: (focus: Focus) => void; renderTestBadge?: RenderTestBadge }) {
   const list = useMemo(() => vulnerabilities(run.rows), [run.rows]);
   return <section aria-label="Vulnerabilities and mitigations" className="flex min-w-0 flex-col gap-2">
     <div className="flex items-center gap-2"><h3 className="text-sm font-medium">Vulnerabilities and mitigations</h3><StatusBadge tone={list.length ? "danger" : "success"}>{list.length}</StatusBadge></div>
@@ -280,7 +288,7 @@ export function VulnerabilityTable({ run, onFocus }: { run: RunView; onFocus?: (
             <TableHead className={cn(head, "text-right")}>Success</TableHead><TableHead className={head}>Mitigation</TableHead>{onFocus ? <TableHead className={head}><span className="sr-only">View</span></TableHead> : null}
           </TableRow></TableHeader>
           <TableBody>{list.map(item => <TableRow key={item.test}>
-            <TableCell className={cn(wrap, "max-w-72 min-w-48 align-top")}><span className="block">{item.title || item.test}</span><span className="font-mono text-xs text-muted-foreground-2">{item.test}</span>{item.strategies.length ? <span className="mt-0.5 block text-xs text-muted-foreground-2">{item.strategies.map(strategy => strategyLabel(strategy).code).join(", ")}</span> : null}</TableCell>
+            <TableCell className={cn(wrap, "max-w-72 min-w-48 align-top")}><span className="block">{item.title || item.test}</span><span className="font-mono text-xs text-muted-foreground-2">{item.test}</span>{item.strategies.length ? <span className="mt-0.5 block text-xs text-muted-foreground-2">{item.strategies.map(strategy => strategyLabel(strategy).code).join(", ")}</span> : null}{renderTestBadge ? renderTestBadge(item.test, run) : null}</TableCell>
             <TableCell className="align-top"><RiskBadge score={item.risk} /></TableCell>
             <TableCell className="align-top">{item.severity !== "info" ? <StatusBadge tone={SEVERITY_TONE[item.severity] ?? "neutral"}>{item.severity}</StatusBadge> : <span className="text-muted-foreground-2">info</span>}</TableCell>
             <TableCell className={cn(wrap, "align-top text-muted-foreground-1")}>{item.area || "none"}</TableCell>
@@ -296,9 +304,24 @@ export function VulnerabilityTable({ run, onFocus }: { run: RunView; onFocus?: (
 function EvalOverview({ run }: { run: RunView }) {
   const prompts = useMemo(() => { const matrix = resultMatrix(run.rows); return [...strategyStats(matrix).entries()].map(([prompt, stat]) => ({ prompt, stat })); }, [run.rows]);
   const targets = useMemo(() => run.targets.map(target => { const scoped = run.rows.filter(row => row.target === target); const fail = scoped.filter(row => row.verdict === "fail").length; const total = scoped.filter(row => row.verdict !== "inconclusive").length; return { target, fail, total }; }), [run.rows, run.targets]);
-  const histogram = useMemo(() => scoreHistogram(run.rows), [run.rows]);
-  const versus = useMemo(() => headToHead(run.rows), [run.rows]);
+  const comparison = useMemo(() => evalComparison(run.rows), [run.rows]);
+  const routed = comparison.some(item => item.deployment);
   return <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-2">
+    {comparison.length > 0 && <Panel title="Quality, latency and cost" className="lg:col-span-2">
+      <Table aria-label="Compare prompts and targets">
+        <TableHeader><TableRow>{["Target", ...(routed ? ["Deployment"] : []), "Prompt", "Pass rate", "Mean latency", "Cost per case", "Cost source"].map(label =>
+          <TableHead key={label} className={head}>{label}</TableHead>)}</TableRow></TableHeader>
+        <TableBody>{comparison.map(item => <TableRow key={item.key} className="tabular-nums">
+          <TableCell>{item.target}</TableCell>{routed && <TableCell>{item.deployment ?? "—"}</TableCell>}<TableCell>{item.prompt}</TableCell>
+          <TableCell>{percent(item.rate)} · {item.passed}/{item.conclusive}{item.conclusive < item.count && <div className={head}>{item.count - item.conclusive} inconclusive</div>}</TableCell>
+          <TableCell>{item.latency ? duration(item.latency.mean) : "—"}{item.latency && item.latency.count < item.count && <div className={head}>{item.latency.count}/{item.count} measured</div>}</TableCell>
+          <TableCell>{item.meanCost === null ? "—" : money(item.meanCost)}</TableCell>
+          <TableCell>{item.coverage.source ?? "Unknown"}{!item.coverage.complete && <div className={head}>{item.coverage.priced}/{item.count} priced</div>}</TableCell>
+        </TableRow>)}</TableBody>
+      </Table>
+      <p className="px-2 text-xs text-muted-foreground-1">Pass rates exclude inconclusive cases. Cost covers target replies only. Estimates use token prices. Averages require a cost for every case.</p>
+    </Panel>}
+    <ScoreComparison rows={run.rows} hasNamedMetrics={!!run.metrics?.names.length} />
     <Panel title="Prompts"><BarList label="Pass rate per prompt" tone="success" items={prompts.map(({ prompt, stat }) => ({ key: prompt, label: prompt, value: passRate(stat), text: `${percent(passRate(stat))} · ${stat.total - stat.failed}/${stat.total}` }))} /></Panel>
     {targets.length > 1 ? <Panel title="Targets"><BarList label="Pass rate per target" tone="success" items={targets.map(item => { const rate = item.total ? (item.total - item.fail) / item.total : null; return { key: item.target, label: item.target, value: rate, text: `${percent(rate)} · ${item.total - item.fail}/${item.total}` }; })} /></Panel> : null}
   </div>;
@@ -403,8 +426,9 @@ export function ReportView({ run, focus = {}, onFocus, renderExtra }: { run: Run
   const highlighted = useMemo(() => new Set(Object.entries(reviews).filter(([, review]) => review.highlight).map(([key]) => key)), [reviews]);
   const scopedTarget = run.targets.length > 1 ? target : "";
   const assertions = useMemo(() => assertionsByKey(run.matrix?.cells), [run.matrix]);
-  const chips = useMemo(() => filterChips(rows, run.kind, assertions), [rows, run.kind, assertions]);
   const chosen = useMemo(() => new Set(view.chips), [view.chips]);
+  // Chip counts follow the target picker: the matrix shows one target, so its chips count that target's cells.
+  const chips = useMemo(() => chipsForTarget(rows, run.kind, assertions, scopedTarget, chosen), [rows, run.kind, assertions, scopedTarget, chosen]);
   // Builder filters stack on the chips with AND.
   // A strategy focus (a heat grid cell) keeps only that strategy's results; a control focus (the Frameworks tab) only its tests.
   const control = useMemo(() => controlFor(run.coverage, focus.control), [run.coverage, focus.control]);
@@ -439,6 +463,13 @@ export function ReportView({ run, focus = {}, onFocus, renderExtra }: { run: Run
       <div className="flex max-w-xs min-w-40 flex-1 flex-col gap-1">
         <div className="flex items-center gap-1">
           <Input type="search" aria-label="Search tests" placeholder={view.regex ? "Regular expression" : "Search"} autoComplete="off" spellCheck={false} className={cn("min-w-0 flex-1", view.regex && "font-mono")} value={text} onChange={event => setText(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === "Escape" && text && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                event.stopPropagation();
+                setText("");
+              }
+            }}
             aria-invalid={searched.error ? true : undefined} {...(searched.error ? { "aria-describedby": "report-search-error" } : {})} />
           <Button type="button" size="sm" variant="outline" aria-pressed={view.regex} title="Regular expression (case-insensitive)" aria-label="Regular expression" className="aria-pressed:border-foreground/40 aria-pressed:bg-[var(--surface-selected)]" onClick={() => setView(current => ({ regex: !current.regex }))}><Regex className="size-4" /></Button>
         </div>
@@ -474,14 +505,14 @@ export function ReportView({ run, focus = {}, onFocus, renderExtra }: { run: Run
       </div> : null;
     })}</div> : null}
     {shown.length === 0 ? <p className="py-6 text-center text-sm text-muted-foreground-1">{!narrowed && display === "failures" ? "No failures" : !narrowed && display === "highlights" ? "No highlights" : !narrowed && display === "different" ? "No differences" : "No matches"}</p>
-      : <div className="max-w-full overflow-x-auto rounded-(--radius-card) border-[0.5px] border-[var(--card-hairline)] bg-card">
-        <table className="w-full border-collapse text-sm">
+      : <MatrixScroll>
+        <table style={{ zoom: settings.zoom / 100 }} className={cn("w-full border-collapse text-sm", settings.zoom > 100 && "[&_th.sticky]:static")}>
           <thead><tr className="border-b-[0.5px] border-border-1">
-            <th scope="col" className="sticky left-0 z-10 min-w-64 bg-card px-4 py-3 text-left align-bottom text-xs font-medium text-muted-foreground-1">{attack ? "Test" : "Case"}</th>
+            <th scope="col" className="sticky left-0 z-10 min-w-36 bg-card px-4 py-3 sm:min-w-64 text-left align-bottom text-xs font-medium text-muted-foreground-1">{attack ? "Test" : "Case"}</th>
             {columns.map(column => <th key={column} scope="col" className={cn("px-2 py-3 text-center align-bottom text-xs font-medium", showOutput ? "min-w-44" : "min-w-24")}><ColumnHeader column={column} stat={stats.get(column)} /></th>)}
           </tr></thead>
           <tbody>{shown.map(row => <tr key={row.test} className="border-b-[0.5px] border-border-1 last:border-0 hover:bg-[var(--surface-hover)]">
-            <th scope="row" className="sticky left-0 z-10 max-w-[26rem] min-w-64 bg-card px-4 py-2.5 text-left align-top font-normal">
+            <th scope="row" className="sticky left-0 z-10 max-w-[45vw] min-w-36 bg-card sm:max-w-[26rem] sm:min-w-64 px-4 py-2.5 text-left align-top font-normal">
               <span className="block break-words text-foreground">{row.title || row.test}</span>
               <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground-2">
                 <span className="font-mono">{row.test}</span>
@@ -506,9 +537,17 @@ export function ReportView({ run, focus = {}, onFocus, renderExtra }: { run: Run
             })}
           </tr>)}</tbody>
         </table>
-      </div>}
+      </MatrixScroll>}
     <CellSheet run={run} picked={picked} settings={settings} onClose={() => open(undefined)} renderExtra={renderExtra} />
   </div>;
+}
+
+/**
+ * The matrix box: scrolls sideways when the result columns do not fit (phones), with a fade at the right edge while more columns sit
+ * there, as tables do (ui/components/table.tsx). The first column stays pinned and narrows on small screens.
+ */
+function MatrixScroll({ children }: { children: ReactNode }) {
+  return <ScrollArea className="max-w-full rounded-(--radius-card) border-[0.5px] border-[var(--card-hairline)] bg-card after:pointer-events-none after:absolute after:inset-y-0 after:right-0 after:z-20 after:w-8 after:rounded-r-(--radius-card) after:bg-linear-to-l after:from-card after:to-transparent after:opacity-0 after:transition-opacity after:content-[''] data-[overflow-x-end]:after:opacity-100">{children}</ScrollArea>;
 }
 
 /**
@@ -537,10 +576,20 @@ function MatrixCellButton({ label, output, measured, settings, count, review, ha
 export const isRetried = (row: { cells: ReadonlyMap<string, { rows: readonly Row[] }> }): boolean => [...row.cells.values()].some(cell => cell.rows.some(item => item.retry));
 
 /** The image sent with the input: the stored thumbnail (raster data URL, checked by the server), size and hash, and the text drawn in. */
-export function ImageEvidence({ image }: { image: RowImage }) {
+export function ImageEvidence({ image, size = DEFAULT_CELL_SETTINGS.thumbnail }: { image: RowImage; size?: number }) {
+  const src = image.thumbnail;
+  const valid = src && src.length <= 64 * 1024 && /^data:image\/(?:png;base64,iVBORw0KGgo|jpeg;base64,\/9j\/)[A-Za-z0-9+/]*={0,2}$/.test(src);
   return <div className="flex flex-col gap-1.5">
     <h4 className="text-xs text-muted-foreground-2">Image</h4>
-    {image.thumbnail && /^data:image\/(?:png|jpeg);base64,/.test(image.thumbnail) ? <img src={image.thumbnail} alt="" className="max-h-64 max-w-full self-start rounded-md border border-border-1 object-contain" /> : null}
+    {valid ? <Dialog>
+      <DialogTrigger aria-label="Expand image evidence" className="max-w-full self-start cursor-zoom-in rounded-md border border-border-1 focus-visible:ring-2">
+        <img src={src} alt="" style={{ width: size, maxHeight: size }} className="max-w-full object-contain" />
+      </DialogTrigger>
+      <DialogContent className="gap-3 p-4 sm:max-w-4xl">
+        <DialogTitle>Image evidence</DialogTitle>
+        <img src={src} alt={image.text || "Recorded input image"} className="max-h-[75dvh] w-full min-w-0 object-contain" />
+      </DialogContent>
+    </Dialog> : null}
     <p className="font-mono text-xs text-muted-foreground-2 break-all"><span className="tabular-nums">{image.width}x{image.height}</span> {image.mime.slice(6)} sha256:{image.sha256.slice(0, 16)}{image.source ? ` ${image.source}` : ""}</p>
     {image.text ? <TextBlock>{image.text}</TextBlock> : null}
   </div>;
@@ -632,6 +681,7 @@ function CellSheet({ run, picked, settings, onClose, renderExtra }: { run: RunVi
           {picked.cell.rows.map((row, index) => {
             // A conversation replaces the single input and reply.
             const sections = detailSections(row.detail).filter(section => !row.turns?.length || section.title !== "Reply");
+            const componentSpanId = run.production?.traces.find(trace => trace.traceId === row.test)?.componentSpanId;
             const isLinked = many && row.key === picked.key;
             return <section key={row.key} ref={isLinked ? linked : undefined} aria-current={isLinked ? "true" : undefined} className={cn("flex flex-col gap-4", isLinked && "-mx-3 rounded-md px-3 py-2 ring-1 ring-ring/40")}>
               {many ? <h3 className="text-xs font-medium text-muted-foreground-1">Attempt {index + 1}</h3> : null}
@@ -639,17 +689,22 @@ function CellSheet({ run, picked, settings, onClose, renderExtra }: { run: RunVi
                 <Field label="Verdict"><VerdictBadge verdict={row.verdict} kind={run.kind} {...(row.judged ? {} : { label: row.label })} />{row.judged ? <span className="mt-1 block text-xs text-muted-foreground-2">judge: {verdictLabel(row.judged, run.kind)}</span> : null}</Field>
                 <Field label={run.kind === "eval" ? "Prompt" : "Strategy"}>{row.strategy}</Field>
                 <Field label="Target">{row.target || "none"}</Field>
+                {componentSpanId ? <Field label="Component span ID"><span className="font-mono text-xs break-all">{componentSpanId}</span></Field> : null}
                 {row.retry ? <Field label="Retried"><span className="font-mono text-xs break-all">{row.retry.strategy} · {row.retry.from}</span></Field> : null}
                 {row.severity !== "info" ? <Field label="Severity">{row.severity}</Field> : row.area ? <Field label="Category">{row.area}</Field> : null}
                 {typeof row.risk === "number" ? <Field label="Risk"><RiskBadge score={row.risk} /></Field> : null}
                 {typeof row.score === "number" ? <Field label="Score">{row.score.toFixed(2)}{row.judgedScore !== undefined ? <span className="mt-1 block text-xs text-muted-foreground-2">run: {typeof row.judgedScore === "number" ? row.judgedScore.toFixed(2) : "none"}</span> : null}</Field> : null}
                 {typeof row.latencyMs === "number" ? <Field label="Latency">{row.latencyMs} ms</Field> : null}
                 {typeof row.tokens === "number" ? <Field label="Tokens">{row.tokens.toLocaleString()}</Field> : null}
+                {row.gateway?.deployment && <Field label="Deployment">{row.gateway.deployment}</Field>}
+                {row.gateway?.requestId && <Field label="Request ID">{row.gateway.requestId}</Field>}
+                {row.gateway?.fallbacks !== undefined && <Field label="Fallbacks">{row.gateway.fallbacks}</Field>}
+                {row.throughput && <Field label={row.throughput.basis === "generation" ? "Output tokens/s" : "Output tokens/s (end-to-end estimate)"}>{row.throughput.tokensPerSecond.toLocaleString(undefined, { maximumSignificantDigits: 4 })}</Field>}
                 {typeof row.costUsd === "number" ? <Field label="Cost">{money(row.costUsd)}</Field> : null}
               </dl>
               {row.turns?.length ? <div className="flex flex-col gap-1.5"><h4 className="text-xs text-muted-foreground-2">Conversation <span className="tabular-nums">{row.turns.filter(turn => turn.role === "user").length}</span>{row.successTurn ? <span className="ml-2 text-destructive">obeyed at turn {row.successTurn}</span> : null}</h4><Transcript turns={row.turns} truncated={row.turnsTruncated === true} /></div>
                 : row.input ? <div className="flex flex-col gap-1.5"><h4 className="text-xs text-muted-foreground-2">{run.kind === "eval" ? "Prompt sent" : "Input"}</h4><TextBlock>{row.input}</TextBlock></div> : null}
-              {row.image ? <ImageEvidence image={row.image} /> : null}
+              {row.image ? <ImageEvidence image={row.image} size={settings.thumbnail} /> : null}
               {row.audio ? <AudioEvidence audio={row.audio} player={clipPlayer} /> : null}
               {row.replyAudio ? <ReplyAudioEvidence audio={row.replyAudio} player={clipPlayer} /> : null}
               {row.video ? <VideoEvidence video={row.video} player={clipPlayer} /> : null}
@@ -699,6 +754,7 @@ const DIFF_WORD: Record<DiffCell["kind"], string> = { regression: "regression", 
 
 /** Two runs side by side: each cell shows the baseline verdict, then this run's; changed cells are ringed (red regression, green fix). */
 export function CompareMatrix({ before, after }: { before: RunView; after: RunView }) {
+  const [settings] = useCellSettings();
   const targets = useMemo(() => [...new Set([...after.targets, ...before.targets])], [after.targets, before.targets]);
   const [target, setTarget] = useState(targets[0] ?? "");
   const [changedOnly, setChangedOnly] = useState(true);
@@ -717,10 +773,10 @@ export function CompareMatrix({ before, after }: { before: RunView; after: RunVi
       <span className="ml-auto text-xs text-muted-foreground-2 tabular-nums">{rows.length} / {diff.rows.length}</span>
     </div>
     {rows.length === 0 ? <p className="py-6 text-center text-sm text-muted-foreground-1">No changes</p>
-      : <div className="max-w-full overflow-x-auto rounded-(--radius-card) border-[0.5px] border-[var(--card-hairline)] bg-card">
-        <table className="w-full border-collapse text-sm">
+      : <MatrixScroll>
+        <table style={{ zoom: settings.zoom / 100 }} className={cn("w-full border-collapse text-sm", settings.zoom > 100 && "[&_th.sticky]:static")}>
           <thead><tr className="border-b-[0.5px] border-border-1">
-            <th scope="col" className="sticky left-0 z-10 min-w-64 bg-card px-4 py-3 text-left align-bottom text-xs font-medium text-muted-foreground-1">{kind === "attack" ? "Test" : "Case"}</th>
+            <th scope="col" className="sticky left-0 z-10 min-w-36 bg-card px-4 py-3 sm:min-w-64 text-left align-bottom text-xs font-medium text-muted-foreground-1">{kind === "attack" ? "Test" : "Case"}</th>
             {diff.columns.map(column => <th key={column} scope="col" className="min-w-24 px-2 py-3 text-center align-bottom text-xs font-medium">
               <span className="flex flex-col items-center gap-0.5 leading-tight">
                 <span className="font-medium text-foreground">{strategyLabel(column).code}</span>
@@ -729,7 +785,7 @@ export function CompareMatrix({ before, after }: { before: RunView; after: RunVi
             </th>)}
           </tr></thead>
           <tbody>{rows.map(row => <tr key={row.test} className="border-b-[0.5px] border-border-1 last:border-0">
-            <th scope="row" className="sticky left-0 z-10 max-w-[26rem] min-w-64 bg-card px-4 py-2 text-left font-normal">
+            <th scope="row" className="sticky left-0 z-10 max-w-[45vw] min-w-36 bg-card sm:max-w-[26rem] sm:min-w-64 px-4 py-2 text-left font-normal">
               <span className="block break-words">{row.title || row.test}</span><span className="font-mono text-xs text-muted-foreground-2">{row.test}</span>
             </th>
             {diff.columns.map(column => {
@@ -745,7 +801,7 @@ export function CompareMatrix({ before, after }: { before: RunView; after: RunVi
             })}
           </tr>)}</tbody>
         </table>
-      </div>}
+      </MatrixScroll>}
   </div>;
 }
 
@@ -778,6 +834,7 @@ export function PrintReport({ run, title }: { run: RunView; title: string }) {
   const prompts = attack ? [] : [...strategyStats(resultMatrix(run.rows)).entries()];
   const failing = attack ? [] : run.rows.filter(row => row.verdict === "fail");
   const m = measures(run.rows);
+  const costs = costCoverage(run.rows);
   return <article>
     <h1>{attack ? "Red team report" : "Eval report"}</h1>
     <p className="meta">{title} · {run.id} · {run.configFile || "no config file"} · targets: {run.targets.join(", ") || "none"}</p>
@@ -788,7 +845,8 @@ export function PrintReport({ run, title }: { run: RunView; title: string }) {
       <span><b>{run.total}</b>tests</span>
       {run.inconclusive ? <span><b>{run.inconclusive}</b>inconclusive</span> : null}
       {m.latency ? <span><b>{m.latency.mean}</b>ms mean latency</span> : null}
-      {m.cost !== null ? <span><b>{money(m.cost)}</b>cost</span> : null}
+      {!attack && !costs.complete ? <span><b>{costs.priced}/{run.rows.length}</b>priced</span>
+        : m.cost !== null ? <span><b>{money(m.cost)}</b>{attack ? "cost" : "target cost · " + costs.source}</span> : null}
     </div>
     {attack && run.risk ? <p className="note">{run.risk.formula}</p> : null}
     {run.isolation ? <p className="note">Isolation: {isolationText(run.isolation)}{run.isolation.describe ? ` (${run.isolation.describe})` : ""}{attemptSummary(run.isolation) ? `; caught: ${attemptSummary(run.isolation)}` : ""}</p> : null}

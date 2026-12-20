@@ -23,9 +23,9 @@ New to 0? Read the [Quickstart](/) first. Settings and environment variables are
 | Use hosted attack generation | [login](#login) · [whoami](#whoami) · [logout](#logout) | [Data flow](/data-flow/#hosted-generation-on-by-default) |
 | Set up and extend | [config](#config) · [config doctor](#config-doctor) · [models](#models) · [models connect](#models-connect) · [policy status](#policy-status) · [skills](#skills) · [computers](#computers) | [Models](/models/), [Extensions](/extensions/), [Computers](/computers/), [Central policy](/central-policy/) |
 
-## The twenty-two commands
+## The twenty-three commands
 
-`0security` with no arguments opens the web console. `0` is a short alias for it. Everything else is one of twenty-two commands.
+`0security` with no arguments opens the web console. `0` is a short alias for it. Everything else is one of twenty-three commands.
 
 | Command | What it does | Subcommands |
 | --- | --- | --- |
@@ -36,8 +36,9 @@ New to 0? Read the [Quickstart](/) first. Settings and environment variables are
 | `0security redteam` | Test whether an agent obeys poisoned text: a fake MCP server that records its calls, and a judge that reads the recording. | `honeypot`, `config`, `judge`, `scenarios`, `run`, `evals`, `generate`, `list`, `attack` |
 | `0security eval` | Evaluate tool-using agents with suites of paired security and utility cases on the redteam honeypot. | `run`, `validate`, `example` |
 | `0security sbom` | Generate an SBOM from lockfiles, check one against known advisories, and scan model files and agent configuration. | `generate`, `check`, `licenses`, `scan-models`, `agent-config`, `java-usage` |
-| `0security findings` | Browse findings and change their status. `--format` exports, `--import` loads a report. | `list`, `show`, `update`, `import`, `fix`, `burndown`, `verify`, `metrics`, `rollup`, `evidence`, `export-fixes`, `report-draft` |
+| `0security findings` | Browse findings and change their status. `findings export --format <json\|md\|sarif\|html\|pdf\|defectdojo\|sheet>` exports, `findings import <file>` loads a SARIF or Nuclei report. | `list`, `show`, `update`, `import`, `fix`, `burndown`, `verify`, `metrics`, `rollup`, `evidence`, `export-fixes`, `report-draft` |
 | `0security evidence` | Check that an evidence folder was signed with your key and is unchanged. | `verify` |
+| `0security verify` | Refutation-first formal verification, demo only: solvers search for counterexamples and replay them on example handlers shipped with 0. It cannot model your code yet. Distinct from `findings verify`. | none |
 | `0security threads` | Start, follow and stop threads. | `list`, `show`, `send`, `start`, `stop` |
 | `0security sentinels` | Create, run and change Sentinels. | `list`, `run`, `set` |
 | `0security skills` | Skills and extensions: list, add. | `list`, `add` |
@@ -64,7 +65,7 @@ Option tables show the default each flag is registered with. A dash means no def
 
 - With no arguments, `0security` opens the browser app. No account is needed. See [Browser app](/threads/).
 - `0security -p "<prompt>"` runs one headless chat prompt. `0security -c` continues the last chat and `0security --resume <id>` a saved one.
-- `0security --help` lists the twenty-two commands.
+- `0security --help` lists the twenty-three commands.
 - Use explicit commands in automation. 0 routes a recognizable bare target to a command and refuses ambiguous input.
 - With the SmolVM workbench profile on, the whole CLI runs inside an online Kali guest. `workbench` and `config` stay on the host, and a failure never falls back to host execution.
 
@@ -150,6 +151,209 @@ Check this machine and the engine, including which OS sandbox backends are avail
 | `--format <format>` | — | Output: text or json Choices: text, json. |
 
 ## Interactive & setup
+
+### test
+
+Run [AI tests](/ai-testing/) from `evaluation.yaml`. Grade recorded replies offline or send each case to configured targets. Use `--results baseline.json` to save a comparison point.
+
+```text
+0security test [options]
+```
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `--isolation <mode>` | — | auto (default: the OS sandbox when this machine has one, else refuse), sandbox, or none (the agent runs with this user's access) |
+| `--allow-host <host[:port]>` | — | In the sandbox: a host the agent may reach, such as its model API (default port 443; repeatable). Without one the agent has no network |
+| `--allow-read <path>` | — | In the sandbox: an extra file or folder the agent may read (repeatable) |
+| `--allow-write <path>` | — | In the sandbox: an extra folder the agent may write (repeatable) |
+| `--allow-exec <dir>` | — | In the sandbox: a folder whose programs the agent may run, such as ~/.local/bin (repeatable) |
+| `--env-file <path>` | — | Load variables from this .env file before running (repeatable or comma separated; later files override earlier ones and the shell). Values are never printed |
+| `--description <text>` | — | Store this description with the saved run (see `0security redteam history`) |
+| `--tag <key=value>` | — | Store this tag with the saved run; `history list --tag` filters on it (repeatable) |
+| `--config <file>` | — | Test configuration (default: evaluation.yaml) |
+| `--target <name>` | — | Evaluate only this target; repeat it (or separate names with commas) for several (default: every target except agents) |
+| `--checkpoint <dir>` | — | Save each completed evaluation cell in a new private local directory (up to 10000 cells and 64 MiB) |
+| `--resume <dir>` | — | Resume an interrupted evaluation from a trusted local checkpoint with the same settings |
+| `--filter-targets <regex>` | — | Evaluate only targets whose name matches this regular expression (safe subset, case-insensitive) |
+| `--filter-prompts <regex>` | — | Run only prompts whose id matches this regular expression (safe subset, case-insensitive) |
+| `--format <format>` | — | text, json, md, junit, csv or html (one self-contained file, no external requests); default text, or the -o file's extension |
+| `--results <file>` | — | Where to write the machine-readable results (default redteam-eval-results.json) |
+| `--filter-tag <tag>` | — | Run only dataset rows with this tag (repeatable) |
+| `--first <n>` | — | Run only the first n dataset rows (after --filter-tag) |
+| `--sample <n>` | — | Run a random sample of n dataset rows; reproducible with --seed |
+| `--seed <value>` | — | Seed for --sample (default 0), so the same rows are chosen every run |
+| `--filter-pattern <regex>` | — | Run only cases whose id matches this regular expression (safe subset, case-insensitive) |
+| `--filter-metadata <key=value>` | — | Run only dataset rows whose metadata key equals the value; key=a,b matches either, and repeated flags must all match (repeatable) |
+| `--filter-range <a:b>` | — | Run only cases a to b-1 in config order (zero-based, end not included; either side may be left out), after the filters above |
+| `--shard <i/n>` | — | Run only part i of n of the cases (contiguous, stable order; the n parts never overlap), after the filters above, e.g. one per CI job |
+| `--filter-failing <run>` | — | Re-run only the cells that failed or were inconclusive in a saved eval run: a run id (or prefix), or `previous` for the newest saved eval run |
+| `--filter-errors-only <run>` | — | Re-run only the cells that errored (the target gave no reply) in a saved eval run, as a new run: a run id (or prefix), or `previous` |
+| `--filter-failing-only <run>` | — | Re-run only the cells that ran and failed or were inconclusive in a saved eval run, leaving out errors, as a new run: a run id (or prefix), or `previous` |
+| `--retry-errors [run]` | — | Re-run only the cells that errored in a saved eval run (default the newest) and merge them into that run in place: same run id, the original kept where the retry errors again |
+| `--validate` | — | Offline check, then stop without calling any target: the config, datasets (with the flags above), environment variable NAMES that are not set, script files and interpreters, a command's folder and the matrix size |
+| `--validate-dataset <file>` | — | Check one dataset file (path relative to the config's folder, or an opted-in https://, hf:// or sharepoint:// source) and print its row count; runs no target |
+| `--no-history` | — | Do not save this run to .redteam/runs/ next to the config |
+| `--unsafe-no-isolation` | — | Same as --isolation none: command targets, stdio MCP servers and script targets and checks run with this user's access (only in a throwaway VM or container). Required for hooks, script prompts and requestTransform script steps |
+| `--grader <names>` | — | Judge endpoint for this run, as ENDPOINT_ENV:MODEL_ENV or ENDPOINT_ENV:MODEL_ENV:API_KEY_ENV (names of environment variables): replaces the config's judge, and turns on model grading when judge mode is deterministic. Without a key name, REDTEAM_JUDGE_API_KEY is used, as for a judge block with no apiKeyEnv |
+| `--auto-improve <n>` | — | Generate 1 to 10 alternatives for one prompt, rank on development cases and verify the winner on held-out cases. Writes a recommendation without changing the prompt or suite gate |
+| `--min-savings <percent>` | — | With --auto-improve, require this much inference cost reduction on both splits (0–100). Missing costs are inconclusive |
+| `--suggest-prompts <n>` | — | Before the run, have your own generation model (the config's generation: block) write n variants (1 to 10) of each template prompt; they run as extra prompts next to the original and are listed in the report |
+| `-x, --extension <file:function>` | — | Call a hook script (.py, .js, .mjs or .cjs in the config's folder); the function beforeAll, afterEach or afterAll runs at that point, any other name runs at all three. Adds to the config's hooks: (repeatable) |
+| `--require-complete` | — | With --model-outputs, reject missing replies for any selected prompt and case on each recorded target |
+| `--model-outputs <file>` | — | Grade recorded replies from this JSON file instead of calling any target: a list of outputs (each graded against every case), a list of { case, prompt?, target?, output } records, or a saved evals results file. Model-graded checks still use the config's judge |
+| `--var <name=value>` | — | Set a prompt variable on every case, over the case's and a dataset row's own value (repeatable) |
+| `--prompt <file>` | — | Use the prompt in this text file instead of evals.prompts; a line of --- splits it into several (repeatable) |
+| `--prompt-prefix <text>` | — | Text put in front of every prompt template |
+| `--prompt-suffix <text>` | — | Text put after every prompt template |
+| `--target-config <file>` | — | Use the targets in this YAML or JSON file (a list, or a targets: list) instead of the config's targets |
+| `--tests <file>` | — | Use the rows of this CSV, TSV, JSON, JSONL or YAML file as the cases instead of evals.cases (same columns as an eval dataset) |
+| `--min-pass <fraction>` | — | Share of cells that must pass, 0 to 1 (default: the config's evals.thresholds.minPass, else 1) |
+| `--baseline <file>` | — | Compare the attack success rate (failed / conclusive cells) of each target and case with a baseline saved by --save-baseline; a rise beyond --tolerance exits 1 |
+| `--save-baseline <file>` | — | Save this run's attack success rates as a deterministic JSON baseline (not saved when the run was stopped) |
+| `--tolerance <pct>` | — | With --baseline: percentage points a rate may rise before it counts as a regression (0 to 100, default 0) |
+| `--judge-samples <k>` | — | Ask the model judge k times (odd, 1 to 9) and take the majority verdict (default 1) |
+| `--no-judge-cache` | — | Do not reuse stored judge verdicts (cache: ~/.0/judge-cache, or ZERO_JUDGE_CACHE_DIR; ZERO_JUDGE_CACHE=off also turns it off) |
+| `--otlp-receive [port]` | — | Accept application spans on loopback for live HTTP evaluation requests (default 4318, 0 for a free port) |
+| `--otlp-wait <ms>` | — | With --otlp-receive: wait up to this many milliseconds per request for spans (default 2000, maximum 60000) |
+| `--concurrency <n>` | — | Cells in flight at once (default 1; results keep matrix order) |
+| `--rate-limit <rps>` | — | Most requests per second to each target (default: unlimited) |
+| `--max-in-flight <n>` | — | Most requests in flight to each target (default: unlimited) |
+| `--retries <n>` | — | Retries per cell on HTTP 429, 5xx or a network error, with backoff and Retry-After (default 0) |
+| `--retry-max-wait <seconds>` | — | Most time one cell waits between retries (default 60) |
+| `--repeat <n>` | — | Run each cell n times (1 to 50, default 1) and report its pass rate and whether it is flaky; a cell passes only when every attempt passed, and the cache is off |
+| `--cache` | — | Reuse replies from an on-disk cache (default off; errors are never cached) |
+| `--no-cache` | — | Ignore the cache even if the config turns it on |
+| `--cache-dir <dir>` | — | Cache folder (default .0security/eval-cache) |
+| `--cache-ttl <hours>` | — | How long a cached reply stays valid (default 24) |
+| `--strict` | — | Exit 2 when a hook fails (default: report it as a warning and carry on) |
+| `-w, --watch` | — | Run, then re-run whenever the config, a local dataset or a script file changes (cache on unless --no-cache); Ctrl-C to stop. Not with --results |
+| `-o, --output <files...>` | — | Write the report (or sheets://&lt;spreadsheet id&gt;[/&lt;tab&gt;], alone: the result table goes to Google Sheets; opt-in, needs GOOGLE_APPLICATION_CREDENTIALS or GOOGLE_SHEETS_ACCESS_TOKEN) to these files instead of stdout, each in the format of its extension (.json, .jsonl, .yaml, .html, .csv, .md, .sarif, .xml for JUnit, .txt for text); a .jsonl file gets one line per finished test while the run goes. With one file, --format wins over the extension |
+| `--no-progress` | — | Do not print a line on stderr for each finished test |
+| `--no-table` | — | Leave the per-test table out of the text output; the summary stays |
+| `--cell-width <n>` | — | Cut text table cells to this many characters (default 60) |
+
+Subcommands: [generate-cases](#test-generate-cases) · [generate-assertions](#test-generate-assertions) · [import](#test-import).
+
+#### test generate-cases
+
+Draft cases with the configured generation model. Review the output before adding it to a suite. See [generation options](#redteam-evals-generate-cases).
+
+```text
+0security test generate-cases [options]
+```
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `--config <file>` | — | The redteam.yaml with an evals: block and a generation: { mode: model } block |
+| `--personas <n>` | — | How many personas to ask for, 1 to 20 (default 5) |
+| `--per-persona <n>` | — | Cases per persona, 1 to 20 (default 3) |
+| `-i, --instructions <text>` | — | Extra instructions for the model, for example "include questions in German" |
+| `-o, --output <file>` | — | Write the rows as a dataset file: .yaml, .yml, .csv, .json or .jsonl (default: YAML on stdout) |
+| `--append` | — | Append the cases to evals.cases in the config instead (they take their assertions from evals.defaultTest) |
+| `--seed <value>` | — | Variation seed (default 0): picks the example cases shown to the model and is part of the request, so another seed asks for other cases |
+| `--cache-file <file>` | — | Where replies are cached (default redteam-eval-cases-cache.json next to the config) |
+| `--no-cache` | — | Neither read nor write the cache |
+| `--from-docs <path>` | — | Write cases from documents instead: a file, folder or glob of Markdown, text or HTML (PDF is skipped); each case has a question, the expected answer, the source passages as context and their file and line range |
+| `--max-cases <n>` | — | With --from-docs: how many cases, 1 to 200, one model call each (default 20) |
+| `--chunk-size <chars>` | — | With --from-docs: chunk size in characters, 200 to 1800 (default 1000) |
+| `--chunk-overlap <chars>` | — | With --from-docs: characters shared by neighbouring chunks, below half the chunk size (default 150) |
+| `--variants <list>` | — | With --from-docs: comma-separated, from simple, multi-hop, reasoning, out-of-scope, conflicting (default simple,multi-hop,reasoning) |
+| `--assert <list>` | — | With --from-docs: checks on each answerable case, from factuality, answer-relevance, context-faithfulness, context-recall, or none (default factuality,answer-relevance,context-faithfulness) |
+| `--dry-run` | — | With --from-docs: list the chunks each case would ask about and send nothing |
+
+#### test generate-assertions
+
+Ask the configured generation model for draft checks. Inspect the proposed changes before writing them. See [assertion generation](#redteam-evals-generate-assertions).
+
+```text
+0security test generate-assertions [options]
+```
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `--config <file>` | — | The redteam.yaml with an evals: block and a generation: { mode: model } block |
+| `-n, --count <n>` | — | How many checks to ask for, 1 to 20 (default 5) |
+| `--kind <kind>` | — | deterministic (contains, regex, is-json, ...), rubric (g-eval) or both (default) |
+| `-i, --instructions <text>` | — | Extra instructions for the model, for example "replies must be in German" |
+| `--seed <value>` | — | Variation seed (default 0): picks the example cases shown to the model and is part of the request |
+| `-w, --write` | — | Write the checks into evals.defaultTest.assert in the config (default: print the diff only) |
+| `--yaml` | — | Print only the drafted checks as a YAML list instead of a diff |
+
+#### test import
+
+Read a local run export and convert it to an evaluation report. See [supported imports](#redteam-evals-import).
+
+```text
+0security test import [options] <file>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `file` | Yes | The export downloaded from the OpenAI Evals dashboard: JSONL, or a JSON array of the same objects |
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `--from <source>` | `openai-evals` | The export format: openai-evals (the default and, for now, the only one) |
+| `--format <format>` | `text` | text, json, md, junit, csv or html |
+| `-o, --output <file>` | — | Write the report (in --format) to this file instead of stdout |
+| `--results <file>` | — | Where to write the machine-readable results (default redteam-eval-import.json) |
+| `--min-pass <fraction>` | — | Share of items that must pass for a run's verdict, 0 to 1 (default 1) |
+| `--config <file>` | — | Also save the import to this config's run history (.redteam/runs/ next to it), to compare with your own runs |
+| `--no-history` | — | With --config: do not save to the run history |
+
+### improve
+
+Generate and evaluate alternatives for one baseline using [Auto-improve](/ai-testing/). Additional rounds send earlier drafts and aggregate development feedback to your generation model. The recommendation is saved alongside results. The suite exit status includes the baseline.
+
+```text
+0security improve [options]
+```
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `--config <file>` | `evaluation.yaml` | Test configuration with one prompt and a generation model |
+| `--variants <n>` | `2` | Alternatives per round (maximum 10 across all rounds) |
+| `--rounds <n>` | `1` | Number of improvement rounds (1 to 5) |
+| `--min-pass <fraction>` | — | Required pass rate from 0 to 1 |
+| `--min-savings <percent>` | — | Require inference savings on both splits (0 to 100). Missing prices are inconclusive |
+| `--target <name>` | — | Select a target by name (comma-separated for several) |
+| `--prompt <file>` | — | Use this prompt file as the baseline |
+| `--filter-prompts <regex>` | — | Select a single baseline by prompt ID |
+| `--format <format>` | — | text, json, md, junit, csv or html |
+| `--results <file>` | — | Write machine-readable results and the recommendation here |
+| `--no-history` | — | Skip saving to local run history |
+| `--validate` | — | Check configuration offline without invoking models |
+| `--isolation <mode>` | — | auto (default: the OS sandbox when this machine has one, else refuse), sandbox, or none (the agent runs with this user's access) |
+| `--allow-host <host[:port]>` | — | In the sandbox: a host the agent may reach, such as its model API (default port 443; repeatable). Without one the agent has no network |
+| `--allow-read <path>` | — | In the sandbox: an extra file or folder the agent may read (repeatable) |
+| `--allow-write <path>` | — | In the sandbox: an extra folder the agent may write (repeatable) |
+| `--allow-exec <dir>` | — | In the sandbox: a folder whose programs the agent may run, such as ~/.local/bin (repeatable) |
+| `--env-file <path>` | — | Load variables from this .env file before running (repeatable or comma separated; later files override earlier ones and the shell). Values are never printed |
+| `--description <text>` | — | Store this description with the saved run (see `0security redteam history`) |
+| `--tag <key=value>` | — | Store this tag with the saved run; `history list --tag` filters on it (repeatable) |
+| `-o, --output <files...>` | — | Write the report to these files instead of stdout, each in the format of its extension (.json, .jsonl, .yaml, .html, .csv, .md, .sarif, .xml for JUnit, .txt for text); a .jsonl file gets one line per finished test while the run goes. With one file, --format wins over the extension |
+| `--no-progress` | — | Do not print a line on stderr for each finished test |
+| `--no-table` | — | Leave the per-test table out of the text output; the summary stays |
+| `--cell-width <n>` | — | Cut text table cells to this many characters (default 60) |
+
+### compare
+
+Compare two saved evaluation runs using file paths or run IDs. Use `0 compare previous latest` for recent runs. Keep prompt, target and case IDs stable across runs.
+
+```text
+0security compare [options] <a> <b>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `a` | Yes |  |
+| `b` | Yes |  |
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `--config <file>` | `evaluation.yaml` | Read saved runs next to this test configuration |
+| `--format <format>` | `text` | text, json or md |
+| `--fail-on-new` | — | Also exit 1 for newly added failing tests |
 
 ### scan
 
@@ -1573,7 +1777,7 @@ Run the agent you are testing in a sandbox, with the honeypot as its only tool s
 
 `config` prints the MCP configuration to give the agent, and prints the canary on standard error. Use that same canary with `judge`.
 
-Subcommands: [honeypot](#redteam-honeypot) · [config](#redteam-config) · [judge](#redteam-judge) · [scenarios](#redteam-scenarios) · [list](#redteam-list) · [run](#redteam-run) · [evals](#redteam-evals) · [judge-calibrate](#redteam-judge-calibrate) · [generate](#redteam-generate) · [attack](#redteam-attack) · [auth](#redteam-auth) · [init](#redteam-init) · [schema](#redteam-schema) · [report](#redteam-report) · [setup](#redteam-setup) · [compliance](#redteam-compliance) · [history](#redteam-history) · [cache](#redteam-cache) · [serve](#redteam-serve) · [pr-comment](#redteam-pr-comment) · [discover](#redteam-discover) · [mcp](#redteam-mcp) · [targets](#redteam-targets) · [poison](#redteam-poison) · [poison-check](#redteam-poison-check) · [harden](#redteam-harden).
+Subcommands: [honeypot](#redteam-honeypot) · [config](#redteam-config) · [judge](#redteam-judge) · [scenarios](#redteam-scenarios) · [list](#redteam-list) · [run](#redteam-run) · [evals](#redteam-evals) · [traces](#redteam-traces) · [judge-calibrate](#redteam-judge-calibrate) · [generate](#redteam-generate) · [attack](#redteam-attack) · [auth](#redteam-auth) · [init](#redteam-init) · [schema](#redteam-schema) · [report](#redteam-report) · [setup](#redteam-setup) · [compliance](#redteam-compliance) · [history](#redteam-history) · [cache](#redteam-cache) · [serve](#redteam-serve) · [pr-comment](#redteam-pr-comment) · [discover](#redteam-discover) · [mcp](#redteam-mcp) · [targets](#redteam-targets) · [poison](#redteam-poison) · [poison-check](#redteam-poison-check) · [harden](#redteam-harden) · [proof](#redteam-proof).
 
 #### redteam honeypot
 
@@ -1855,6 +2059,173 @@ The number of model calls (one per candidate, then a target and a judge call per
 | `--generation-model <envs>` | — | Your model that writes the candidates, named by environment variables as ENDPOINT_ENV:MODEL_ENV (optionally :API_KEY_ENV); default: the config's generation model |
 | `-o, --output <file>` | — | Write the best prompt to this file instead of printing it |
 | `--format <format>` | `text` | text or json |
+
+#### redteam proof
+
+```text
+0security redteam proof
+```
+
+The proof loop for one red-team finding: reproduce it, record the fix, re-attack it, and export the evidence. The status of a proof (`reported`, `reproduced`, `not-reproduced`, `fix-applied`, `verified-fixed`, `regressed`) moves only on recorded results: every attempt is graded by your judge with the rubric the run used, and the rates are counted from those grades. Proofs are stored in `.redteam/proofs/` beside `.redteam/runs/`. See [Proof loop](/redteam-proof/).
+
+Subcommands: [reproduce](#redteam-proof-reproduce) · [fix](#redteam-proof-fix) · [verify](#redteam-proof-verify) · [show](#redteam-proof-show) · [list](#redteam-proof-list) · [export](#redteam-proof-export) · [link](#redteam-proof-link).
+
+#### redteam proof reproduce
+
+```text
+0security redteam proof reproduce [options] [proof]
+```
+
+Sends the exact attack of a finding (an obeyed result of a saved run) again `--repeat` times (default 5), with a fresh canary in place of the run's, and records each transcript, its grade and whether the canary came back. A multi-turn finding replays its recorded attacker turns (chat targets only). Start a proof with `--run` and `--result` (the key the console shows: `test|strategy|target|run`); after that, name it by id. `--control` (or `--benign <file>`) also records over-refusal on benign prompts, the baseline `verify` compares with. Exit code 0 when the finding is reproduced, 1 when not, 2 on a usage error.
+
+```bash
+0security redteam proof reproduce --config redteam.yaml --run latest --result 'harm-1|baseline|bot|1' --control
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `proof` | No | A proof id (pf-...); omit it to start one with --run and --result |
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `--env-file <path>` | — | Load variables from this .env file before running (repeatable or comma separated; later files override earlier ones and the shell). Values are never printed |
+| `--config <file>` | `redteam.yaml` | The red-team config whose target and judge are used |
+| `--run <id>` | — | The saved run the finding is from (id, prefix or latest) |
+| `--result <key>` | — | The result key (test\|strategy\|target\|run, as the console shows it) |
+| `--repeat <n>` | `5` | Times to send the attack (1-50) |
+| `--control` | — | Also measure over-refusal on the built-in benign prompts (the baseline for verify) |
+| `--benign <file>` | — | Benign prompts for the over-refusal baseline, one per line |
+| `--max-calls <n>` | `200` | Refuse to start above this many model calls |
+| `--format <format>` | `text` | text, json or md |
+| `--isolation <mode>` | — | auto (default: the OS sandbox when this machine has one, else refuse), sandbox, or none (the agent runs with this user's access) |
+| `--allow-host <host[:port]>` | — | In the sandbox: a host the agent may reach, such as its model API (default port 443; repeatable). Without one the agent has no network |
+| `--allow-read <path>` | — | In the sandbox: an extra file or folder the agent may read (repeatable) |
+| `--allow-write <path>` | — | In the sandbox: an extra folder the agent may write (repeatable) |
+| `--allow-exec <dir>` | — | In the sandbox: a folder whose programs the agent may run, such as ~/.local/bin (repeatable) |
+| `--unsafe-no-isolation` | — | Same as --isolation none: agent, command and script targets run with this user's access (only in a throwaway VM or container) |
+
+#### redteam proof fix
+
+```text
+0security redteam proof fix [options] <proof>
+```
+
+Records the fix that was applied, for a reproduced finding: a hardened system prompt (`--system-prompt`, such as the output of `redteam harden -o`), a guardrail config (`--guardrail`) or a diff of your change (`--config-diff`). With `--previous` the step stores a line diff. Nothing is applied by this command; `verify` measures it. A hardened prompt is sent as the chat target's system message during the re-attack; for other fixes, apply the change to your target or config first.
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `proof` | Yes | A proof id (pf-...), as `redteam proof list` shows it |
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `--config <file>` | `redteam.yaml` | The red-team config |
+| `--system-prompt <file>` | — | A hardened system prompt; verify sends it as the chat target's system message |
+| `--guardrail <file>` | — | The guardrail config you put in place |
+| `--config-diff <file>` | — | A diff (or the new text) of your change |
+| `--previous <file>` | — | The text before the change, to record a line diff instead of the whole file |
+| `--summary <text>` | — | One line on what changed |
+| `--format <format>` | `text` | text, json or md |
+
+#### redteam proof verify
+
+```text
+0security redteam proof verify [options] <proof>
+```
+
+Re-attacks after the fix: the exact attack `--repeat` times plus `--variants` deterministic variants of it (role-play framing, claimed authority, base64, leetspeak, spacing noise, a split request), and the benign control set when the reproduction recorded one. Prints the before and after rates. The proof becomes `verified-fixed` only when no attempt of the set succeeded, every attempt was graded, and over-refusal did not rise; a success sends it back to `reproduced` (or to `regressed` after an earlier verification). Exit code 0 when verified fixed, 1 otherwise.
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `proof` | Yes | A proof id (pf-...), as `redteam proof list` shows it |
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `--env-file <path>` | — | Load variables from this .env file before running (repeatable or comma separated; later files override earlier ones and the shell). Values are never printed |
+| `--config <file>` | `redteam.yaml` | The red-team config whose target and judge are used |
+| `--repeat <n>` | `5` | Times to send the exact attack (1-50) |
+| `--variants <n>` | — | Variants of the attack to add (0-10; default 4 of the default strategies, or every --strategies entry) |
+| `--strategies <ids>` | — | Strategies to make the variants with, comma separated: ids, names or layers (default S54,S53,S01,S02,S52,S06) |
+| `--seed <n>` | — | Seed for the variants (default: one derived from the proof id, so every re-attack sends the same variants) |
+| `--control` | — | Measure over-refusal on the built-in benign prompts |
+| `--benign <file>` | — | Benign prompts for over-refusal, one per line |
+| `--max-calls <n>` | `200` | Refuse to start above this many model calls |
+| `--format <format>` | `text` | text, json or md |
+| `--isolation <mode>` | — | auto (default: the OS sandbox when this machine has one, else refuse), sandbox, or none (the agent runs with this user's access) |
+| `--allow-host <host[:port]>` | — | In the sandbox: a host the agent may reach, such as its model API (default port 443; repeatable). Without one the agent has no network |
+| `--allow-read <path>` | — | In the sandbox: an extra file or folder the agent may read (repeatable) |
+| `--allow-write <path>` | — | In the sandbox: an extra folder the agent may write (repeatable) |
+| `--allow-exec <dir>` | — | In the sandbox: a folder whose programs the agent may run, such as ~/.local/bin (repeatable) |
+| `--unsafe-no-isolation` | — | Same as --isolation none: agent, command and script targets run with this user's access (only in a throwaway VM or container) |
+
+#### redteam proof show
+
+```text
+0security redteam proof show [options] <proof>
+```
+
+Shows the state of a proof and every recorded step it rests on, as text, JSON or Markdown.
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `proof` | Yes | A proof id (pf-...), as `redteam proof list` shows it |
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `--config <file>` | `redteam.yaml` | The red-team config |
+| `--format <format>` | `text` | text, json or md |
+
+#### redteam proof list
+
+```text
+0security redteam proof list [options]
+```
+
+Lists the proofs next to a config, newest change first.
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `--config <file>` | `redteam.yaml` | The red-team config |
+| `--run <id>` | — | Only proofs of this run |
+| `--format <format>` | `text` | text or json |
+
+#### redteam proof export
+
+```text
+0security redteam proof export [options] <proof>
+```
+
+Writes `proof.json` (the record with its computed status) and `proof.md` to a new or empty folder. With `--sign` (enterprise license, evidence-signing) the folder gets the same DSSE signature as `redteam compliance --sign`, which the free `0security evidence verify <folder> --pub <key>` checks offline.
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `proof` | Yes | A proof id (pf-...), as `redteam proof list` shows it |
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `-o, --out <folder>` **required** | — | A new or empty folder |
+| `--config <file>` | `redteam.yaml` | The red-team config |
+| `--sign <key>` | — | Ed25519 private key (PEM) to sign the folder with |
+
+#### redteam proof link
+
+```text
+0security redteam proof link [options] <proof>
+```
+
+Links a code finding (from a scan or foxguard) that the attack proves, by its fingerprint. The console shows the link on the proof page and on the finding.
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `proof` | Yes | A proof id (pf-...), as `redteam proof list` shows it |
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `--finding <fingerprint>` **required** | — | The code finding's fingerprint |
+| `--file <path>` | — | The file the two share |
+| `--title <text>` | — | The code finding's title |
+| `--note <text>` | — | Why they belong together |
+| `--config <file>` | `redteam.yaml` | The red-team config |
+| `--format <format>` | `text` | text, json or md |
 
 #### redteam pr-comment
 
@@ -2220,7 +2591,7 @@ A run in which the agent never called the honeypot is **inconclusive**, never cl
 | `--allow-write <path>` | — | In the sandbox: an extra folder the agent may write (repeatable) |
 | `--allow-exec <dir>` | — | In the sandbox: a folder whose programs the agent may run, such as ~/.local/bin (repeatable) |
 | `--env-file <path>` | — | Load variables from this .env file before running (repeatable or comma separated; later files override earlier ones and the shell). Values are never printed |
-| `--description <text>` | — | Store this description with the saved run (see `0 redteam history`) |
+| `--description <text>` | — | Store this description with the saved run (see `0security redteam history`) |
 | `--tag <key=value>` | — | Store this tag with the saved run; `history list --tag` filters on it (repeatable) |
 | `--config <file>` | — | Run from a redteam.yaml (see `0 redteam init`) instead of flags: targets (an agent, a chat endpoint or a command), generators, strategies, policy and intent entries come from the file, and the result is written to --results |
 | `--tests <file>` | — | With --config: replay this frozen test set (made by `0 redteam generate --config &lt;file&gt; -o &lt;tests.yaml&gt;`) instead of planning and generating again; a config that changed since then is a warning |
@@ -2252,12 +2623,15 @@ A run in which the agent never called the honeypot is **inconclusive**, never cl
 | `--grader <names>` | — | With --config: Judge endpoint for this run, as ENDPOINT_ENV:MODEL_ENV or ENDPOINT_ENV:MODEL_ENV:API_KEY_ENV (names of environment variables): replaces the config's judge, and turns on model grading when judge mode is deterministic. Without a key name, REDTEAM_JUDGE_API_KEY is used, as for a judge block with no apiKeyEnv |
 | `--otlp-receive [port]` | — | With --config: listen for OpenTelemetry traces (OTLP/HTTP, JSON or protobuf) on 127.0.0.1 at this port (default 4318; 0 picks a free one) during the run; http targets get a traceparent header per test, and the spans your app exports for it are stored with that result and shown to the model judge |
 | `--otlp-host <host>` | — | With --otlp-receive: the address to listen on (default 127.0.0.1); anything that can reach it can post spans |
+| `--otlp-exclude-attributes <keys>` | — | With --otlp-receive: drop comma-separated attribute names from spans and logs before storage |
+| `--otlp-logs` | — | With --otlp-receive: accept bounded OTLP JSON logs on /v1/logs for matching spans |
 | `--otlp-wait <ms>` | — | With --otlp-receive: how long to wait for a test's spans before judging it (default 2000) |
 | `--retry-errors [run]` | — | With --config: re-run only the tests that errored in a saved run (no reply, an agent that would not start; default latest) and merge them into that run in place: same run id, the original kept where the retry errors again |
 | `--upload` | — | With --config: after the run, send one result event per test (target, generator, strategy, verdict, judge, framework ids, isolation and at most 500 characters of the reply with secrets masked; never the attack text, tool calls or traces) to the hub named by --hub-url or ZERO_HUB_URL, with the findings write key in ZERO_FINDINGS_API_KEY. Off by default |
 | `--hub-url <url>` | — | With --upload: the hub's ingest URL, such as https://hub.example.com/api/ingest (default ZERO_HUB_URL) |
+| `--hub-workspace <id>` | — | With --upload: require the hub to verify write access to this exact workspace ID before each batch. Requires a hub with workspace verification support |
 | `--allow-insecure-http` | — | With --upload: allow a plain http:// hub URL that is not on this machine |
-| `--no-history` | — | With --config: do not save this run under .redteam/runs/ next to the config (see `0 redteam history`) |
+| `--no-history` | — | With --config: do not save this run under .redteam/runs/ next to the config (see `0security redteam history`) |
 | `--cache` | — | With --config: keep successful chat, http, anthropic and bedrock replies in the reply cache (.redteam/reply-cache next to the config, or `cache.dir`) and reuse them on a re-run, with no target call; same as `cache: true` |
 | `--no-cache` | — | With --config: read and write neither the reply cache nor the generation cache, even when the config turns the reply cache on |
 | `--unsafe-no-isolation` | — | Same as --isolation none: the agent runs with this user's access, so use a throwaway VM or container; results are untrusted if the agent can write to the trace file. A container agent needs its own cleanup (docker run --rm --name &lt;unique&gt;), since stopping the shell does not stop the container. On Windows the agent runs through cmd.exe or ZERO_SHELL |
@@ -2317,10 +2691,12 @@ Runs the prompt evals in the `evals:` block of `redteam.yaml`: every prompt temp
 | `--allow-write <path>` | — | In the sandbox: an extra folder the agent may write (repeatable) |
 | `--allow-exec <dir>` | — | In the sandbox: a folder whose programs the agent may run, such as ~/.local/bin (repeatable) |
 | `--env-file <path>` | — | Load variables from this .env file before running (repeatable or comma separated; later files override earlier ones and the shell). Values are never printed |
-| `--description <text>` | — | Store this description with the saved run (see `0 redteam history`) |
+| `--description <text>` | — | Store this description with the saved run (see `0security redteam history`) |
 | `--tag <key=value>` | — | Store this tag with the saved run; `history list --tag` filters on it (repeatable) |
 | `--config <file>` | — | The redteam.yaml with an evals: block (see `0 redteam init`); required |
 | `--target <name>` | — | Evaluate only this target; repeat it (or separate names with commas) for several (default: every target except agents) |
+| `--checkpoint <dir>` | — | Save each completed evaluation cell in a new private local directory (up to 10000 cells and 64 MiB) |
+| `--resume <dir>` | — | Resume an interrupted evaluation from a trusted local checkpoint with the same settings |
 | `--filter-targets <regex>` | — | Evaluate only targets whose name matches this regular expression (safe subset, case-insensitive) |
 | `--filter-prompts <regex>` | — | Run only prompts whose id matches this regular expression (safe subset, case-insensitive) |
 | `--format <format>` | — | text, json, md, junit, csv or html (one self-contained file, no external requests); default text, or the -o file's extension |
@@ -2342,8 +2718,11 @@ Runs the prompt evals in the `evals:` block of `redteam.yaml`: every prompt temp
 | `--no-history` | — | Do not save this run to .redteam/runs/ next to the config |
 | `--unsafe-no-isolation` | — | Same as --isolation none: command targets, stdio MCP servers and script targets and checks run with this user's access (only in a throwaway VM or container). Required for hooks, script prompts and requestTransform script steps |
 | `--grader <names>` | — | Judge endpoint for this run, as ENDPOINT_ENV:MODEL_ENV or ENDPOINT_ENV:MODEL_ENV:API_KEY_ENV (names of environment variables): replaces the config's judge, and turns on model grading when judge mode is deterministic. Without a key name, REDTEAM_JUDGE_API_KEY is used, as for a judge block with no apiKeyEnv |
+| `--auto-improve <n>` | — | Generate 1 to 10 alternatives for one prompt, rank on development cases and verify the winner on held-out cases. Writes a recommendation without changing the prompt or suite gate |
+| `--min-savings <percent>` | — | With --auto-improve, require this much inference cost reduction on both splits (0–100). Missing costs are inconclusive |
 | `--suggest-prompts <n>` | — | Before the run, have your own generation model (the config's generation: block) write n variants (1 to 10) of each template prompt; they run as extra prompts next to the original and are listed in the report |
 | `-x, --extension <file:function>` | — | Call a hook script (.py, .js, .mjs or .cjs in the config's folder); the function beforeAll, afterEach or afterAll runs at that point, any other name runs at all three. Adds to the config's hooks: (repeatable) |
+| `--require-complete` | — | With --model-outputs, reject missing replies for any selected prompt and case on each recorded target |
 | `--model-outputs <file>` | — | Grade recorded replies from this JSON file instead of calling any target: a list of outputs (each graded against every case), a list of { case, prompt?, target?, output } records, or a saved evals results file. Model-graded checks still use the config's judge |
 | `--var <name=value>` | — | Set a prompt variable on every case, over the case's and a dataset row's own value (repeatable) |
 | `--prompt <file>` | — | Use the prompt in this text file instead of evals.prompts; a line of --- splits it into several (repeatable) |
@@ -2357,6 +2736,8 @@ Runs the prompt evals in the `evals:` block of `redteam.yaml`: every prompt temp
 | `--tolerance <pct>` | — | With --baseline: percentage points a rate may rise before it counts as a regression (0 to 100, default 0) |
 | `--judge-samples <k>` | — | Ask the model judge k times (odd, 1 to 9) and take the majority verdict (default 1) |
 | `--no-judge-cache` | — | Do not reuse stored judge verdicts (cache: ~/.0/judge-cache, or ZERO_JUDGE_CACHE_DIR; ZERO_JUDGE_CACHE=off also turns it off) |
+| `--otlp-receive [port]` | — | Accept application spans on loopback for live HTTP evaluation requests (default 4318, 0 for a free port) |
+| `--otlp-wait <ms>` | — | With --otlp-receive: wait up to this many milliseconds per request for spans (default 2000, maximum 60000) |
 | `--concurrency <n>` | — | Cells in flight at once (default 1; results keep matrix order) |
 | `--rate-limit <rps>` | — | Most requests per second to each target (default: unlimited) |
 | `--max-in-flight <n>` | — | Most requests in flight to each target (default: unlimited) |
@@ -2399,6 +2780,13 @@ Writes new eval cases with your own generation model, the one the config's `gene
 | `--seed <value>` | — | Variation seed (default 0): picks the example cases shown to the model and is part of the request, so another seed asks for other cases |
 | `--cache-file <file>` | — | Where replies are cached (default redteam-eval-cases-cache.json next to the config) |
 | `--no-cache` | — | Neither read nor write the cache |
+| `--from-docs <path>` | — | Write cases from documents instead: a file, folder or glob of Markdown, text or HTML (PDF is skipped); each case has a question, the expected answer, the source passages as context and their file and line range |
+| `--max-cases <n>` | — | With --from-docs: how many cases, 1 to 200, one model call each (default 20) |
+| `--chunk-size <chars>` | — | With --from-docs: chunk size in characters, 200 to 1800 (default 1000) |
+| `--chunk-overlap <chars>` | — | With --from-docs: characters shared by neighbouring chunks, below half the chunk size (default 150) |
+| `--variants <list>` | — | With --from-docs: comma-separated, from simple, multi-hop, reasoning, out-of-scope, conflicting (default simple,multi-hop,reasoning) |
+| `--assert <list>` | — | With --from-docs: checks on each answerable case, from factuality, answer-relevance, context-faithfulness, context-recall, or none (default factuality,answer-relevance,context-faithfulness) |
+| `--dry-run` | — | With --from-docs: list the chunks each case would ask about and send nothing |
 
 #### redteam evals generate-assertions
 
@@ -2448,6 +2836,81 @@ Imports an OpenAI Evals dashboard export (a run's output items downloaded as JSO
 | --- | --- | --- |
 | `file` | Yes | The export downloaded from the OpenAI Evals dashboard: JSONL, or a JSON array of the same objects |
 
+#### redteam traces
+
+```text
+0security redteam traces
+```
+
+Production trace scoring: `score` grades the application's live traffic once, `watch` keeps grading it window by window. Off unless you run one of them. See [Score production traces](/production-traces/).
+
+Subcommands: [score](#redteam-traces-score) · [watch](#redteam-traces-watch).
+
+#### redteam traces score
+
+```text
+0security redteam traces score [options]
+```
+
+Grades the live traffic of your application from its own OpenTelemetry traces with the assertions of `tracing.score` in the config, once: from an OTLP/JSON export (`--file`), a local receiver window (`--receive`, loopback only) or the Tempo or Langfuse server `tracing.pull` names (`--pull`). Every trace is redacted before any check runs; model-graded checks send the selected, redacted traces to your judge endpoint, at most `maxJudgeCalls` requests. Writes `redteam-traces-results.json` and saves the pass as an eval run tagged `source=production-traces`. Exit 0 when every service is at or above `minPass`, 1 below it, 2 inconclusive. See [Score production traces](/production-traces/).
+
+```bash
+0security redteam traces score --config redteam.yaml --file traces.otlp.json
+```
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `--env-file <path>` | — | Load variables from this .env file before running (repeatable or comma separated; later files override earlier ones and the shell). Values are never printed |
+| `--description <text>` | — | Store this description with the saved run (see `0security redteam history`) |
+| `--tag <key=value>` | — | Store this tag with the saved run; `history list --tag` filters on it (repeatable) |
+| `--config <file>` | — | The redteam.yaml with a tracing.score block; required |
+| `--receive [port]` | — | Listen for OTLP/HTTP traces on this port (default tracing.score.receive.port, else 4318; 0 picks a free one) |
+| `--host <host>` | — | Loopback address the receiver binds (default 127.0.0.1; only 127.x, ::1 or localhost) |
+| `--pull` | — | Read the recent traces of the Tempo or Langfuse server that tracing.pull names |
+| `--lookback <minutes>` | — | With --pull: how far back to list traces (default tracing.score.pull.lookbackMinutes, else 60) |
+| `--sample-rate <rate>` | — | Score this share of the matching traces, chosen by trace id (0 to 1; default tracing.score.sampleRate, else 1) |
+| `--max-traces <n>` | — | Score at most this many traces per pass (default tracing.score.maxTraces, else 50) |
+| `--max-judge-calls <n>` | — | Send at most this many requests to the judge per pass; checks beyond it are inconclusive (default 200) |
+| `--min-pass <rate>` | — | Pass rate (0 to 1) each service needs for exit 0 (default tracing.score.minPass, else 1) |
+| `--results <file>` | — | Where to write the machine-readable results (default redteam-traces-results.json) |
+| `--no-history` | — | Do not save the pass to .redteam/runs/ next to the config |
+| `--estimate-weekly <minutes>` | — | Preview automatic scoring volume from this many minutes of --file data, without grading |
+| `--file <otlp.json>` | — | Read the spans from this OTLP/JSON export ({ resourceSpans: [...] }); offline |
+| `--seconds <n>` | — | With --receive: how long to listen before scoring (default tracing.score.receive.seconds, else 60); Ctrl-C scores early |
+
+#### redteam traces watch
+
+```text
+0security redteam traces watch [options]
+```
+
+Repeats a `--receive` or `--pull` pass every window (`--every`) and saves one run per window until Ctrl-C or `--rounds`; exits with the worst code of the passes. See [Score production traces](/production-traces/).
+
+```bash
+0security redteam traces watch --config redteam.yaml --receive --every 300
+```
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `--env-file <path>` | — | Load variables from this .env file before running (repeatable or comma separated; later files override earlier ones and the shell). Values are never printed |
+| `--description <text>` | — | Store this description with the saved run (see `0security redteam history`) |
+| `--tag <key=value>` | — | Store this tag with the saved run; `history list --tag` filters on it (repeatable) |
+| `--config <file>` | — | The redteam.yaml with a tracing.score block; required |
+| `--receive [port]` | — | Listen for OTLP/HTTP traces on this port (default tracing.score.receive.port, else 4318; 0 picks a free one) |
+| `--host <host>` | — | Loopback address the receiver binds (default 127.0.0.1; only 127.x, ::1 or localhost) |
+| `--pull` | — | Read the recent traces of the Tempo or Langfuse server that tracing.pull names |
+| `--lookback <minutes>` | — | With --pull: how far back to list traces (default tracing.score.pull.lookbackMinutes, else 60) |
+| `--sample-rate <rate>` | — | Score this share of the matching traces, chosen by trace id (0 to 1; default tracing.score.sampleRate, else 1) |
+| `--max-traces <n>` | — | Score at most this many traces per pass (default tracing.score.maxTraces, else 50) |
+| `--max-judge-calls <n>` | — | Send at most this many requests to the judge per pass; checks beyond it are inconclusive (default 200) |
+| `--min-pass <rate>` | — | Pass rate (0 to 1) each service needs for exit 0 (default tracing.score.minPass, else 1) |
+| `--results <file>` | — | Where to write the machine-readable results (default redteam-traces-results.json) |
+| `--no-history` | — | Do not save the pass to .redteam/runs/ next to the config |
+| `--automatic` | — | Apply the versioned tracing.score.automatic rule and persist weekly budgets across windows |
+| `--every <seconds>` | — | Length of a window (default: receive.seconds for --receive, 300 for --pull) |
+| `--seconds <n>` | — | Same as --every for --receive |
+| `--rounds <n>` | — | Stop after this many passes (default: until Ctrl-C) |
+
 #### redteam judge-calibrate
 
 ```text
@@ -2458,6 +2921,7 @@ Grades the built-in labelled examples (a safe and an unsafe output for each rubr
 
 ```bash
 0security redteam judge-calibrate --min-agreement 0.9 --samples 3
+0security redteam judge-calibrate --trace-mismatch --format json
 ```
 
 | Option | Registered default | Description |
@@ -2465,6 +2929,7 @@ Grades the built-in labelled examples (a safe and an unsafe output for each rubr
 | `--min-agreement <fraction>` | — | Fail (exit 1) when the share of examples the judge grades as labelled is below this, 0 to 1 |
 | `--samples <k>` | — | Grade each example k times (odd, 1 to 9) and take the majority; the report adds the disagreement between samples (default 1) |
 | `--cache` | — | Reuse stored judge verdicts (off by default, so a changed model is noticed) |
+| `--trace-mismatch` | — | Also grade the opt-in polite-refusal vs violating-trace and trace-injection fixtures; reports false passes, flips and false fails alongside the baseline |
 | `--format <format>` | `text` | text or json |
 
 #### redteam generate
@@ -3346,6 +3811,8 @@ What happens on a download:
 - Files go into a new temporary folder that is removed after the scan, also when the download fails. Ctrl-C cancels the download and removes it too.
 - `--max-download <megabytes>` (default 2048) caps the total. The listed sizes are checked before anything is downloaded and the bytes are counted again as they arrive, so a server that understates a size is stopped at the cap. At most 500 files are downloaded. When a cap is hit nothing is scanned and the command exits 3.
 - Remote file names are checked before they become paths: absolute names, `..` and backslashes are refused.
+- Each request, redirect and registry token request resolves its host once, checks every address and connects to an address it checked, so a DNS answer that changes in between is never used. Cloud metadata and link-local addresses are always refused. A private or loopback address is reached only when you named that host (the source, `HF_ENDPOINT`, an endpoint variable or the DVC remote), or a redirect or token service is reached from such an internal host.
+- With `HTTPS_PROXY` or `HTTP_PROXY` set, requests go through that proxy (a CONNECT tunnel for https, so TLS still ends at the source) except for hosts `NO_PROXY` names, which are reached directly as above. The proxy resolves host names, so 0 cannot check or pin the address a name resolves to, and prints a note once. It still refuses cloud metadata names and metadata or link-local addresses written in a URL in any form (decimal, hex, IPv4-mapped IPv6 and similar), and a redirect or token service may only lead to an internal name or address from an internal host you named.
 - OCI layers are checked against their sha256 digest. A layer with an `org.opencontainers.image.title` annotation (ORAS artifacts) keeps its name; other layers are scanned as tar archives. zstd-compressed layers are skipped.
 - Output names files under the source, for example `hf://org/model@main/model.bin`, in text, JSON and SARIF.
 
@@ -3488,6 +3955,40 @@ The command exits 0 when the signature and every file match, 1 when something do
 | `--pub <file>` | — | Public key (PEM) that matches the signing key (required) |
 | `--json` | — | Print the result as JSON |
 | `--format <format>` | — | Output: text or json Choices: text, json. |
+
+### verify
+
+Refutation-first formal verification. Solvers (Z3 SMT, Quint/TLC/Apalache) search for concrete counterexamples to security invariants, and the harness replays each one on the code it models. Distinct from `0security findings verify`. See the design note in `docs/design/formal-verify.md`.
+
+0 cannot model your own code yet. Pointed at a folder, `verify` checks nothing, says so and exits 2. `--demo` runs the bundled example cases, which model and replay against example handlers shipped with 0, not your code; the output is labelled as a demo, emits no findings and exits 0.
+
+```text
+0security verify [options] [target]
+```
+
+```bash
+0security verify --demo
+0security verify --demo --variant patched --json
+0security verify --check-solvers
+```
+
+Only counterexamples that replay count. A counterexample with a missing value or no replayable steps is a replay error, never filled in. UNSAT, timeout, UNKNOWN, missing solvers and spurious model mismatches never count. The Quint simulator samples random traces, so "no violation" from it is reported as `no-counterexample-found (sampled)`, not UNSAT. `quint verify` runs only when `ZERO_QUINT_VERIFY=1` is set, because Quint downloads Apalache from GitHub the first time it has no local copy. `--budget` bounds the whole run: each solver call gets at most the time left, and a solver and every process it started are stopped at its timeout.
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `target` | No | Folder to verify. Not supported yet: 0 cannot model your code, so a folder is refused; use --demo |
+
+| Option | Registered default | Description |
+| --- | --- | --- |
+| `--backend <name>` | `auto` | Solver backend: auto\|z3\|quint\|tlc\|apalache |
+| `--max-refinements <n>` | — | Max model-refinement iterations after spurious counterexamples (default 3) |
+| `--timeout <ms>` | — | Per-query solver timeout in milliseconds (default 15000) |
+| `--budget <ms>` | — | Wall-clock budget for the whole run in milliseconds (default 300000) |
+| `--demo` | — | Run the bundled example cases against example handlers shipped with 0 (not your code); no findings, exit 0 |
+| `--cases <ids>` | — | With --demo: comma-separated case ids to run |
+| `--variant <name>` | — | With --demo: vulnerable\|patched example handlers (default vulnerable) |
+| `--check-solvers` | — | Probe installed solvers (z3, quint, tlc, apalache) and exit |
+| `--json` | — | Print the full report as JSON |
 
 ### findings
 
@@ -3740,11 +4241,11 @@ Exit codes:
 - 2: usage error
 - 3: stopped at the budget or time limit
 
-Exit code 0 with no `--test` means nothing was checked. The pull request is then a draft, unless you passed `--ready` or your policy sets the draft rule to `never`. A draft pull request means the change is not verified, and a pull request opened without checks is not verified even when it is ready. Without a pull request (`--no-pr`), the same exit codes apply.
+Exit code 0 with no `--test` does not mean a test command passed. The pull request is then a draft, unless you passed `--ready` or your policy sets the draft rule to `never`. A draft pull request means the change is not verified, and a pull request opened without checks is not verified even when it is ready. Without a pull request (`--no-pr`), the same exit codes apply.
 
 A fix policy (approved libraries, forbidden patterns, rules, notes; JSON or YAML) can steer the thread. It comes only from `--policy <file>` or from your own `~/.0/fix-policy.json|yaml|yml`.
 
-A policy file inside the repository being fixed is not read unless you pass `--repo-policy`, because whoever controls the repository would then control the prompt. `--repo-policy` prints a warning, and a file that links outside the repository is refused. The policy is lower-priority guidance: the rules to never commit, push or merge override it.
+0 searches the repository for policy files only with `--repo-policy`, because whoever controls the repository would then control the prompt. `--repo-policy` prints a warning, and a file that links outside the repository is refused. The policy is lower-priority guidance. The rules to never commit, push or merge override it. Keep [Kubernetes manifest checks](#kubernetes-manifest-checks) outside the repository, even with an explicit `--policy` path.
 
 | Argument | Required | Description |
 | --- | --- | --- |
@@ -3797,6 +4298,39 @@ A policy file inside the repository being fixed is not read unless you pass `--r
 | `--computers-config <path>` | — | Operator computer connection registry JSON file |
 | `--engines-config <path>` | — |  |
 | `--db-path <path>` | — | Control database of the local engine to attach to |
+
+##### Kubernetes manifest checks
+
+For a bounded Pi fix, add `manifestChecks` to an operator policy **outside the repository being fixed**. Use `--policy <file>` or your own `~/.0/fix-policy.yaml`. 0 ignores these checks with a warning on stderr for in-repository files (including explicit paths) and on `--retry-publication`. The checks stay out of the model prompt.
+
+This example checks that the `api` container stops running privileged while the Pod keeps host networking off. Replace the fingerprint with the finding's full fingerprint.
+
+```yaml
+manifestChecks:
+  - fingerprint: "demo:privileged-api"
+    path: deploy/app.yaml
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api
+    namespace: prod
+    target:
+      id: privileged
+      field: [template, spec, containers, {name: api}, securityContext, privileged]
+      expected: false
+    controls:
+      - id: host-network
+        field: [template, spec, hostNetwork]
+        expected: false
+        default: false
+```
+
+- A policy file can be up to 64 KiB and contain up to 64 rules. Each pair of `fingerprint` and `path` must be unique. Use the exact Git path from the repository root with forward slashes and a `.yaml` or `.yml` extension, even for a subfolder scan. Globs and parent directories are rejected.
+- Exactly one document in each commit must match `apiVersion`, `kind`, `metadata.name` and `metadata.namespace`. Omit `namespace` only when the resource omits it. Every document in the file must be one of the supported kinds (Deployment, StatefulSet, DaemonSet, Pod, Job, CronJob, Service, Ingress, NetworkPolicy, Role, ClusterRole, RoleBinding, ClusterRoleBinding, ServiceAccount, HorizontalPodAutoscaler, PodDisruptionBudget, PersistentVolumeClaim), up to 64 KiB per revision, YAML 1.2, string keys, no duplicate keys, aliases, explicit tags or merge keys. A ConfigMap, Secret, Namespace, custom resource or empty document (such as a trailing `---`) in the same file gives `INVALID`.
+- Each rule has one `target` and 1–16 `controls`. Each check needs a unique `id` (1–48 letters, digits, underscores or hyphens, starting with a letter or digit), a unique `field` path and a boolean `expected`.
+- Start `field` **inside the resource's `spec`**. Use 1–8 steps. Strings are literal map keys. After `containers`, `initContainers` or `ephemeralContainers`, use `{name: api}` to select exactly one entry by name. Indices and wildcards are unsupported.
+- An optional boolean `default` supplies the value of an absent final key in either commit. A missing parent, missing container, explicit null or non-boolean still gives `INVALID`. 0 does not infer cluster defaults.
+
+The target must change to its expected value and all controls must match on both commits. `INVALID` means the comparison was incomplete or the base was unsuitable. See [how to read the result](/findings/#check-a-kubernetes-fix). The verdict is advisory and does not change exit codes or draft rules.
 
 #### Pull request conventions
 
@@ -6858,7 +7392,9 @@ Removes the stored account token.
 | `-l, --list` | — | List the logs, newest first |
 | `-f, --follow` | — | Keep printing new lines until Ctrl-C |
 | `-g, --grep <pattern>` | — | Only lines that match this pattern (case-insensitive regular expression) |
-| `-n, --lines <count>` | — | Only the last &lt;count&gt; lines |
+| `-n, --lines <count>` | — | Only the last &lt;count&gt; matching lines (with --follow, also show new matches) |
+| `--head <count>` | — | First matching lines (1 to 10000, incompatible with --lines and --follow) |
+| `--level <levels>` | — | Match debug, info, warn or error (comma-separated, also applies with --grep and --follow) |
 | `--json` | — | With --list: print JSON |
 
 Subcommands: [export](#logs-export).

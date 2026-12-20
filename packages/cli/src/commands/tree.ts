@@ -58,9 +58,11 @@ import { registerThreatModelCommand } from "./threat-model.js";
 import { registerCiCommand } from "./ci-init.js";
 import { registerSbomCommand } from "./sbom.js";
 import { registerEvidenceCommand } from "./evidence.js";
+import { registerFormalVerifyCommand } from "./formal-verify.js";
 import { registerProbeCommand } from "./probe.js";
 import { registerRedteamCommand } from "./redteam.js";
 import { registerLoginCommand, registerLogoutCommand, registerWhoamiCommand } from "./cloud-auth.js";
+import { registerTestCommand, registerImproveCommand, registerCompareCommand } from "./ai-testing.js";
 import { registerEvalCommand } from "./eval.js";
 import { registerPromptsCommand } from "./prompts.js";
 import { registerPolicyCommand } from "./policy.js";
@@ -69,6 +71,9 @@ import { registerLogsCommand } from "./logs.js";
 import { registerFeedbackCommand } from "./feedback.js";
 
 export function registerCommandTree(program: Command): void {
+  registerTestCommand(program);
+  registerImproveCommand(program);
+  registerCompareCommand(program);
   registerScanCommand(program);
   registerThreatModelCommand(program);
   registerCiCommand(program);
@@ -81,6 +86,7 @@ export function registerCommandTree(program: Command): void {
   registerReportsCommand(program);
   registerFindingsCommand(program);
   registerEvidenceCommand(program);
+  registerFormalVerifyCommand(program);
   nest(program, "findings", [registerFindingsExportCommand, registerFindingsKeysCommand, registerFindingsImportCommand, (parent) => registerFixCommand(parent), (parent) => registerBurndownCommand(parent), (parent) => registerVerifyCommand(parent), (parent) => registerVariantsCommand(parent), (parent) => registerFindingsUploadCommand(parent), (parent) => registerFindingsPushCommand(parent),(parent) => registerFindingsIssuesCommand(parent), (parent) => registerFindingsReviewCommentsCommand(parent), (parent) => registerFindingsReportDraftCommand(parent), (parent) => registerFindingsEvidenceCommand(parent), (parent) => registerFindingsExportFixesCommand(parent), (parent) => registerFindingsMetricsCommand(parent), (parent) => registerFindingsRollupCommand(parent), (parent) => registerFindingsReproduceCommand(parent), (parent) => registerFindingsContextCommand(parent)]);
   registerWorkflowCommand(program); // also registers `chats` and `automation`
   registerMissionsCommand(program);

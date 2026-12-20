@@ -6,12 +6,24 @@
  * download starts (from the listed sizes) and again while the bytes stream in. Only the files a folder scan would read
  * are fetched. Remote names are untrusted: each is checked for traversal before it becomes a path. The caller scans the
  * folder with scanModelPath and then calls cleanup(), which removes everything.
+ *
+ * Every hop (the first request, each redirect, a registry token realm) resolves its host once, checks every address and
+ * connects to a checked address (fetchScoped in ../http.ts), so a DNS answer cannot change between the check and the
+ * connection. Metadata and link-local addresses are always refused. Internal addresses (isPrivateAddress) are reached only
+ * when the user named an internal host: the source itself, or a redirect or realm reached from one.
+ *
+ * When HTTPS_PROXY or HTTP_PROXY applies to a hop (NO_PROXY is honoured, as fetch reads it), the hop goes through that proxy
+ * instead. The proxy resolves the name, so the address cannot be pinned; the same rules are applied to what the URL itself
+ * says: metadata names and metadata or link-local literals (in any spelling the URL parser accepts) are always refused, and
+ * an internal name or literal is reached only from a host the user named that is internal. A note says so once per run.
  */
 import { createHash, type Hash } from "node:crypto";
 import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync, writeSync } from "node:fs";
 import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
+import { fetchScoped, isPrivateAddress } from "../http.js";
+import { proxyForUrl, proxySettingsFromEnv, redactProxyUrl, type EnvProxySettings } from "../proxy-env.js";
 import { classifyAddress } from "../policy/scoped-target.js";
 import { modelScanRole } from "./scan.js";
 import { signV4, uriEncode } from "./sigv4.js";
@@ -27,7 +39,10 @@ export class RemoteSourceError extends Error {}
 export class RemoteSizeLimitError extends RemoteSourceError {}
 
 export interface RemoteOptions {
+  /** Replaces the pinned transport (tests). The caller then owns DNS and the address checks. */
   fetch?: typeof fetch;
+  /** Replaces DNS for the pinned transport (tests). */
+  lookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
   /** Where credentials and endpoint overrides are read from. Default: process.env. */
   env?: NodeJS.ProcessEnv;
   /** Most bytes downloaded in total. Default 2 GiB. */
@@ -40,6 +55,8 @@ export interface RemoteOptions {
   tempRoot?: string;
   /** Aborts every request; the temporary folder is removed. */
   signal?: AbortSignal;
+  /** Where the one-time proxy note goes. Default: stderr. */
+  onNote?: (text: string) => void;
 }
 export interface RemoteFile { path: string; size: number }
 export interface RemoteDownload {
@@ -80,12 +97,26 @@ function isInternalHost(url: URL): boolean {
  * May a redirect or a token realm send us to target, when the user asked for from?
  * Never to a metadata or link-local address, https only (http stays on localhost), and an internal host only when the user already pointed at one.
  */
-function isSafeHop(target: URL, from: URL): boolean {
+function isSafeHop(target: URL, from: URL, fromInternal = isInternalHost(from)): boolean {
   if (target.protocol === "http:") { if (!LOCAL_HOST.test(target.host) || !LOCAL_HOST.test(from.host)) return false; }
   else if (target.protocol !== "https:") return false;
   const host = bareHost(target);
   if (METADATA_HOSTS.has(host) || (isIP(host) && classifyAddress(host) === "blocked")) return false;
-  return !isInternalHost(target) || isInternalHost(from);
+  return !isInternalHost(target) || fromInternal;
+}
+
+/**
+ * Check an http(s) remote named by a scanned project (a DVC remote url) before the first request. Metadata and link-local
+ * targets are always refused, as for redirects. Internal hosts and plain http stay allowed: DVC remotes on a company
+ * server (http://dvc.corp:8080, an address on the private network) are the normal setup.
+ */
+export function assertSafeHttpRemoteUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try { parsed = new URL(rawUrl); } catch (error) { throw new RemoteSourceError(`Invalid remote URL '${rawUrl}': ${(error as Error).message}`); }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new RemoteSourceError(`Refused unsupported remote protocol ${parsed.protocol}`);
+  const host = bareHost(parsed);
+  if (METADATA_HOSTS.has(host) || (isIP(host) && classifyAddress(host) === "blocked")) throw new RemoteSourceError(`Refused unsafe remote destination ${parsed.origin}: metadata and link-local addresses are never fetched.`);
+  return parsed;
 }
 
 /** Registries whose token service lives on another domain. */
@@ -160,21 +191,30 @@ export class DownloadSession {
   readonly files: RemoteFile[] = [];
   bytes = 0;
   skipped = 0;
-  readonly fetch: typeof fetch;
+  readonly fetch?: typeof fetch;
+  readonly lookup?: RemoteOptions["lookup"];
   readonly env: NodeJS.ProcessEnv;
   readonly maxBytes: number;
   readonly maxFiles: number;
   readonly metadata: boolean;
   readonly signal?: AbortSignal;
+  readonly #proxy: EnvProxySettings | undefined;
+  readonly #onNote: (text: string) => void;
+  #proxyNoted = false;
   #removed = false;
+  /** Origins the user named whose host is internal by its DNS answer. */
+  readonly #internalOrigins = new Set<string>();
 
   constructor(options: RemoteOptions) {
-    this.fetch = options.fetch ?? fetch;
+    if (options.fetch) this.fetch = options.fetch;
+    if (options.lookup) this.lookup = options.lookup;
     this.env = options.env ?? process.env;
     this.maxBytes = options.maxBytes ?? DEFAULT_REMOTE_LIMITS.maxBytes;
     this.maxFiles = options.maxFiles ?? DEFAULT_REMOTE_LIMITS.maxFiles;
     this.metadata = options.metadata !== false;
     if (options.signal) this.signal = options.signal;
+    this.#proxy = proxySettingsFromEnv(this.env);
+    this.#onNote = options.onNote ?? (text => { process.stderr.write(`${text}\n`); });
     this.dir = mkdtempSync(join(options.tempRoot ?? tmpdir(), "0-modelscan-"));
   }
 
@@ -195,7 +235,12 @@ export class DownloadSession {
   /** Fail before any byte moves when the listed sizes already pass a cap. */
   plan(files: Array<{ size?: number }>): void {
     if (files.length > this.maxFiles) throw new RemoteSizeLimitError(`The source has ${files.length} files to scan, more than the limit of ${this.maxFiles}. Point at a smaller folder.`);
-    const listed = files.reduce((sum, file) => sum + (file.size ?? 0), 0);
+    let listed = 0;
+    for (const file of files) {
+      if (file.size === undefined) continue;
+      if (!Number.isSafeInteger(file.size) || file.size < 0) throw new RemoteSourceError(`The source declares an invalid file size (${String(file.size)}).`);
+      listed += file.size;
+    }
     if (this.bytes + listed > this.maxBytes) throw new RemoteSizeLimitError(`The files to scan add up to ${megabytes(listed)} MB, more than the download limit of ${megabytes(this.maxBytes)} MB. Raise --max-download or point at fewer files.`);
   }
 
@@ -203,17 +248,69 @@ export class DownloadSession {
     return this.signal ? AbortSignal.any([this.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
   }
 
-  async request(url: string, headers: Record<string, string> = {}, download = false): Promise<Response> {
+  /**
+   * Refuse a DNS answer: metadata and link-local always; an internal address unless the user named this host (`from` is
+   * undefined) or reached it from a host they named that is internal.
+   */
+  #checkAddress(url: URL, address: string, from: URL | undefined): void {
+    if (classifyAddress(address) === "blocked") throw new RemoteSourceError(`Refused ${url.host}: it resolves to ${address}, a metadata or link-local address, which is never fetched.`);
+    if (!isPrivateAddress(address)) return;
+    if (!from) { this.#internalOrigins.add(url.origin); return; }
+    if (this.isInternalSource(from)) return;
+    throw new RemoteSourceError(`Refused ${url.host}: it resolves to the internal address ${address}, and ${from.host}, which sent us there, is not an internal host you named.`);
+  }
+
+  /** Did the user name an internal host here: by its name, or by the DNS answer of a request already made to it? */
+  isInternalSource(url: URL): boolean {
+    return isInternalHost(url) || this.#internalOrigins.has(url.origin);
+  }
+
+  /**
+   * The checks for a hop that goes through the operator's proxy, which resolves the name itself: a metadata name is refused,
+   * and an internal name only when the user named this host or reached it from an internal host they named. A literal
+   * address gets the full address check in fetchScoped (authorizeAddress).
+   */
+  #checkProxiedHost(url: URL, from: URL | undefined): void {
+    const host = bareHost(url);
+    if (METADATA_HOSTS.has(host)) throw new RemoteSourceError(`Refused ${url.host}: it is a metadata host, which is never fetched.`);
+    if (isIP(host) || !from || !isInternalHost(url) || this.isInternalSource(from)) return;
+    throw new RemoteSourceError(`Refused ${url.host}: it is an internal host, and ${from.host}, which sent us there, is not an internal host you named.`);
+  }
+
+  /** One hop. The default transport resolves once, checks every answer and connects to a checked address, or goes through the operator's proxy. */
+  #send(url: URL, headers: Record<string, string>, download: boolean, from: URL | undefined): Promise<Response> {
+    const timeoutMs = download ? DOWNLOAD_TIMEOUT_MS : METADATA_TIMEOUT_MS;
+    const init: RequestInit = { headers, redirect: "manual", signal: this.signalFor(timeoutMs) };
+    if (this.fetch) return this.fetch(url.href, init);
+    const proxy = proxyForUrl(url, this.#proxy);
+    if (proxy) {
+      this.#checkProxiedHost(url, from);
+      if (!this.#proxyNoted) {
+        this.#proxyNoted = true;
+        this.#onNote(`Model downloads go through the proxy ${redactProxyUrl(proxy)}. The proxy resolves host names, so the address a name resolves to is not checked or pinned; metadata and link-local addresses written in a URL are still refused.`);
+      }
+    }
+    return fetchScoped(url.href, init, {
+      baseUrl: url.href, allowPublicNetwork: true, maxRedirects: 0, timeoutMs, maxResponseBytes: Number.MAX_SAFE_INTEGER,
+      authorizeAddress: (target, address) => this.#checkAddress(target, address, from),
+      ...(proxy ? { proxy } : this.lookup ? { lookup: this.lookup } : {}),
+    });
+  }
+
+  /** GET with manual redirects. `from` is the host the user named when this URL came from a server (a token realm). */
+  async request(url: string, headers: Record<string, string> = {}, download = false, from?: URL): Promise<Response> {
     let initialUrl: URL;
     try { initialUrl = new URL(url); } catch (error) { throw new RemoteSourceError(`Invalid URL '${url}': ${(error as Error).message}`); }
+    const named = from ?? initialUrl;
     let currentUrl = initialUrl;
     let currentHeaders = { ...headers };
     for (let redirects = 0; ; redirects++) {
       let response: Response;
       try {
-        response = await this.fetch(currentUrl.href, { headers: currentHeaders, redirect: "manual", signal: this.signalFor(download ? DOWNLOAD_TIMEOUT_MS : METADATA_TIMEOUT_MS) });
+        response = await this.#send(currentUrl, currentHeaders, download, redirects === 0 && !from ? undefined : named);
       } catch (error) {
         if (this.signal?.aborted) throw new RemoteSourceError("The download was cancelled.");
+        if (error instanceof RemoteSourceError) throw error;
         throw new RemoteSourceError(`Could not reach ${currentUrl.host}: ${(error as Error).message}`);
       }
       if (response.status < 300 || response.status >= 400) return response;
@@ -223,7 +320,7 @@ export class DownloadSession {
       if (redirects >= MAX_REDIRECTS) throw new RemoteSourceError(`Too many redirects from ${initialUrl.host}.`);
       let nextUrl: URL;
       try { nextUrl = new URL(location, currentUrl); } catch { throw new RemoteSourceError(`The server redirected to an invalid URL.`); }
-      if (!isSafeHop(nextUrl, initialUrl)) throw new RemoteSourceError(`Refused redirect to unsafe target ${nextUrl.origin}.`);
+      if (!isSafeHop(nextUrl, named, this.isInternalSource(named))) throw new RemoteSourceError(`Refused redirect to unsafe target ${nextUrl.origin}.`);
       if (nextUrl.origin !== currentUrl.origin) currentHeaders = stripSensitiveHeaders(currentHeaders);
       currentUrl = nextUrl;
     }
@@ -498,12 +595,12 @@ async function downloadOci(source: Extract<RemoteSource, { kind: "oci" }>, sessi
       let realm: URL;
       try { realm = new URL(bearer.realm); } catch { throw new RemoteSourceError("The registry returned an invalid Bearer realm URL."); }
       const registryUrl = new URL(base);
-      if (!isSafeHop(realm, registryUrl)) throw new RemoteSourceError(`The registry asked for a token from ${realm.origin}, which is not https or is an unsafe destination; refused.`);
+      if (!isSafeHop(realm, registryUrl, session.isInternalSource(registryUrl))) throw new RemoteSourceError(`The registry asked for a token from ${realm.origin}, which is not https or is an unsafe destination; refused.`);
       if (bearer.service) realm.searchParams.set("service", bearer.service);
       realm.searchParams.set("scope", bearer.scope ?? `repository:${source.repository}:pull`);
       // OCI_USERNAME and OCI_PASSWORD go only to the registry's own token service; any other realm gets an anonymous token request.
       const withheld = Boolean(basic) && !isRegistryRealm(registryUrl, realm);
-      const tokenResponse = await session.request(realm.href, basic && !withheld ? { authorization: basic } : {});
+      const tokenResponse = await session.request(realm.href, basic && !withheld ? { authorization: basic } : {}, false, registryUrl);
       if (!tokenResponse.ok && withheld) throw new RemoteSourceError(`${source.registry} asked for a token from ${realm.host}, which is not part of the registry, so OCI_USERNAME and OCI_PASSWORD were not sent and the anonymous request failed (${tokenResponse.status}). Set OCI_TOKEN to pull from this registry.`);
       if (!tokenResponse.ok) throw failed("Getting a registry token", tokenResponse);
       let body: { token?: unknown; access_token?: unknown };

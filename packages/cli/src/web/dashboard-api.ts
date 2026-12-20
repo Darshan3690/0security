@@ -24,7 +24,7 @@ import { CollaborationService } from "./collaboration.js";
 import { assertTeamConsoleMutation } from "./team-web.js";
 import { MAX_SNAPSHOT_WINDOW, MAX_EVENTS_WAIT_SECONDS, parseSnapshotWindow, parseMessagePage, summarizeConsoleWorker } from "./console-snapshot-window.js";
 import { openSharedDb, evictSharedDb } from "./shared-db.js";
-import { findingsServiceFor } from "./findings-service.js";
+import { findingsServiceFor, mainRecordPath, refreshSharedFindings } from "./findings-service.js";
 import { labelFamilies } from "./findings-ranking.js";
 import { handleFindingFamilyRequest } from "./finding-family-routes.js";
 import { handleOutboundWebhookRequest } from "./outbound-webhooks.js";
@@ -124,25 +124,25 @@ export async function handleWebConsoleApiRequest(
   if (method !== "GET" && method !== "HEAD") invalidateReadCache();
   const path = requestUrl.pathname.slice("/api/console/".length);
   const input = method === "GET" || method === "HEAD" ? undefined : await readJson(req);
-  const member = team?.auth.resolveSession(req);
+  const member = await team?.auth.resolveSession(req);
   const author = member ? { userId: member.userId, displayName: member.displayName } : undefined;
   auditConsoleRequest(res, path, method, input, { engineRequest: !team, teamEnabled: team?.auth.enabled === true, ...(member ? { displayName: member.displayName } : {}) });
   if (team?.auth.enabled && method !== "GET" && method !== "HEAD") {
     const readResume = /^saved\/[^/]+\/resume$/.test(path) && input !== null && typeof input === "object" && Object.keys(input).length === 0;
-    if (/^saved\/[^/]+\/resume$/.test(path) && team.auth.resolveSession(req)?.role !== "owner" && !readResume) throw new WebRequestError("Only workspace owners can override a saved conversation's configuration.", 403);
+    if (/^saved\/[^/]+\/resume$/.test(path) && (await team.auth.resolveSession(req))?.role !== "owner" && !readResume) throw new WebRequestError("Only workspace owners can override a saved conversation's configuration.", 403);
     const liveId = /^sessions\/([^/]+)/.exec(path)?.[1];
     const bodyId = input && typeof input === "object" && "sessionId" in input && typeof input.sessionId === "string" ? input.sessionId : undefined;
     const savedId = /^saved\/([^/]+)/.exec(path)?.[1];
     const savedLiveId = savedId ? gateway.list().find(item => item.id === savedId || item.savedId === savedId)?.id : undefined;
     const id = liveId ?? bodyId ?? savedLiveId;
-    if (id && !readResume) assertTeamConsoleMutation(req, id, team.auth, team.collaboration, gateway);
+    if (id && !readResume) await assertTeamConsoleMutation(req, id, team.auth, team.collaboration, gateway);
   }
   try {
     const refreshMetrics = await handleMetricHostRefreshRequest(path, method, input, Boolean(team) && (!team!.auth.enabled || member?.role === "owner"));
     if (refreshMetrics) { json(res, refreshMetrics.status, refreshMetrics.data); return true; }
     const metrics = handleMetricsRequest(path, method, requestUrl.searchParams, !team?.auth.enabled || member?.role === "owner");
     if (metrics) { json(res, metrics.status, metrics.data); return true; }
-    const auditLog = handleAuditLogRequest(path, method, requestUrl.searchParams, { teamEnabled: team?.auth.enabled === true, ...(member?.role ? { role: member.role, permissions: member.permissions } : {}) });
+    const auditLog = await handleAuditLogRequest(path, method, requestUrl.searchParams, { teamEnabled: team?.auth.enabled === true, ...(member?.role ? { role: member.role, permissions: member.permissions } : {}) });
     if (auditLog) { json(res, auditLog.status, auditLog.data); return true; }
     const webhooks = await handleOutboundWebhookRequest(path, method, input, requestUrl.searchParams, { teamEnabled: team?.auth.enabled === true, ...(member?.role ? { role: member.role } : {}) });
     if (webhooks) { json(res, webhooks.status, webhooks.data); return true; }
@@ -161,7 +161,7 @@ export async function handleWebConsoleApiRequest(
     const repositories = await handleRepositoriesRequest(repositoryCatalogFor(github), path, method, requestUrl.searchParams);
     if (repositories) { json(res, repositories.status, repositories.data); return true; }
     if (path === "github" && method === "GET") { json(res, 200, { github: await github.status() }); return true; }
-    const webhookReply = handleWebhookConsoleRequest(path, method, webhook ?? {});
+    const webhookReply = await handleWebhookConsoleRequest(path, method, webhook ?? {});
     if (webhookReply) { json(res, webhookReply.status, webhookReply.data); return true; }
     if (path === "github/connect" && method === "POST") { json(res, 200, { github: await github.connect(input) }); return true; }
     if (path === "github/device-auth" && method === "POST") {
@@ -180,7 +180,7 @@ export async function handleWebConsoleApiRequest(
     const sentinel = await sentinels.handle(requestUrl.pathname, method, input, requestUrl.searchParams, {
       userId: member?.userId ?? "local", displayName: member?.displayName ?? "Local operator",
       ...(team?.auth.enabled ? { role: member?.role ?? "viewer" } : {}),
-      onMissionCreated: id => { if (team?.auth.enabled && team.collaboration) team.collaboration.register(id, getSessionId(req)!); },
+      onMissionCreated: id => { if (team?.auth.enabled && team.collaboration) void team.collaboration.register(id, getSessionId(req)!).catch(() => undefined); },
     });
     if (sentinel) { json(res, sentinel.status, sentinel.data); return true; }
     const instructions = handleInstructionsRequest(path, method, input, requestUrl.searchParams);
@@ -201,7 +201,9 @@ export async function handleWebConsoleApiRequest(
       if (method === "GET") json(res, 200, { sessions: gateway.list() }, { conditional: true });
       else if (method === "POST") {
         const session = gateway.create(input);
-        if (team?.auth.enabled && team.collaboration) team.collaboration.register(session.id, getSessionId(req)!);
+        // With shared Threads, the lease is in the database before the reply, so any replica can find the owner.
+        await gateway.replicated(session.id);
+        if (team?.auth.enabled && team.collaboration) await team.collaboration.register(session.id, getSessionId(req)!);
         json(res, 201, { session });
       }
       else json(res, 405, { error: "Method not allowed." });
@@ -240,7 +242,7 @@ export async function handleWebConsoleApiRequest(
       }
       else if (id && parts.length === 2 && method === "DELETE") { await gateway.removeSaved(id); json(res, 200, { ok: true }); }
       else if (id && parts[2] === "archive" && method === "POST") json(res, 200, { session: gateway.archiveSaved(id, input) });
-      else if (id && parts[2] === "resume" && method === "POST") json(res, 201, { session: await gateway.resume(id, input) });
+      else if (id && parts[2] === "resume" && method === "POST") { const session = await gateway.resume(id, input); await gateway.replicated(session.id); json(res, 201, { session }); }
       else if (id && parts[2] === "export" && method === "GET") json(res, 200, gateway.exportSaved(id));
       else json(res, 405, { error: "Method not allowed." });
       return true;
@@ -442,7 +444,8 @@ export async function handleApiRequest(
       return true;
     }
 
-    const db = await openSharedDb(dbPath);
+    // With replicas, every replica's scan events (the copy is kept current in the background).
+    const db = await openSharedDb(await mainRecordPath(dbPath));
     let sequence = 0;
     let cursor = decodePresentationCursor(req.headers["last-event-id"]);
     const sendPersisted = () => {
@@ -526,6 +529,8 @@ export async function handleApiRequest(
       } finally {
         resetDb.close();
       }
+      // With replicas, the reset database's rows leave the shared record before the next read here.
+      await refreshSharedFindings();
       return true;
     }
   }
@@ -534,6 +539,8 @@ export async function handleApiRequest(
     // Three pollers (3-5 s) hit this; share one computation per ~1 s window.
     const body = await readThrough(`dashboard:${dbPath ?? process.env["ZERO_DB_PATH"] ?? ""}`, async () => {
       const db = await openSharedDb(dbPath);
+      // Cases and work items come from the main database; with replicas, from every replica's (workers stay per replica).
+      const record = await openSharedDb(await mainRecordPath(dbPath));
       try {
         // Findings live in the shared database and in one database per `0 scan` run: show them as one list.
         const merged = await findingsServiceFor(dbPath).list();
@@ -547,10 +554,10 @@ export async function handleApiRequest(
           return { fingerprint: family.key, latest, count: family.count, scanCount: family.scanCount, sourceScanIds: family.sourceScanIds,
             provenance: family.provenance, workflow: buildWorkflowSummary([latest], [], family.activeSessions, family.verdictCounts) };
         });
-        const workItems = (db.listWorkItems?.({ limit: 5000 }) ?? []) as DBWorkItemRow[];
+        const workItems = (record.listWorkItems?.({ limit: 5000 }) ?? []) as DBWorkItemRow[];
         const workers = (db.listWorkers?.(50) ?? []) as DBWorkerRow[];
         const derivedCases = buildCases(scans, groups);
-        const persistedCases = (db.listCases?.(200) ?? []) as Array<{
+        const persistedCases = (record.listCases?.(200) ?? []) as Array<{
           id: string;
           target: string;
           targetType: string;
@@ -576,6 +583,7 @@ export async function handleApiRequest(
         };
       } finally {
         db.close();
+        record.close();
       }
     });
     json(res, 200, scope ? { ...scopeDashboardBody(body, scope), queue: summarizeQueue([], []) } : body, { conditional: true });
@@ -596,7 +604,7 @@ export async function handleApiRequest(
     const url = new URL(req.url ?? pathname, "http://localhost");
     const rawLimit = Number(url.searchParams.get("limit") ?? "20");
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 20;
-    const db = await openSharedDb(dbPath);
+    const db = await openSharedDb(await mainRecordPath(dbPath));
     try {
       const events = (db.listRecentEvents(limit) as DashboardRecentEventRow[])
         .filter(event => !scope || (typeof event.scanTarget === "string" && scope(event.scanTarget)))
