@@ -1,4 +1,5 @@
 import type { Command } from "commander";
+import { normalizeFindingFilters, OPEN_STATUS, statusMatches } from "./findings-filter-values.js";
 import chalk from "chalk";
 import { executedPocLine, acceptanceExpiresWithin, describeAttackerImpact, compareFindingsBySeverity, effectiveTriageStatus } from "@0/engine/shared";
 import type { FindingTriageStatus, LayerVerdict } from "@0/engine/shared";
@@ -14,8 +15,8 @@ import { resolveFindingId, shortFindingId, shortFingerprint } from "../finding-i
 import { livePhrase, rowLive, rowVerification, verificationJudgment, verificationPhrase } from "../finding-verification.js";
 import { readVariantLinks, VARIANT_FIXED_PENDING_MERGE, rowRootCause, rowVariantOf, variantLines, type VariantLink } from "../finding-variants.js";
 import { executedPocPhrase, rowExecutedPoc, reproductionDetail, reproductionPhrase, rowReproduction } from "../finding-reproduction.js";
-import { refuseReplicaLocalWrite } from "../ha-finding-edits.js";
-import { auditTriage, buildTriageRequest, triageLabel, type TriageFlags } from "./findings-triage.js";
+import { editFinding, haFindingsReadPath, openFindingsToRead, recordSharedAudit, refuseReplicaLocalWrite } from "../ha-finding-edits.js";
+import { auditTriage, buildTriageRequest, triageAuditEvent, triageLabel, type TriageFlags } from "./findings-triage.js";
 import { UsageError, errorLine } from "./output.js";
 import { foldSimilarGroups } from "./findings-dedupe.js";
 import { findingRejection, rejectionPhrase } from "../finding-rejection.js";
@@ -257,11 +258,8 @@ async function renderFindingsList(opts: FindingsListOptions): Promise<void> {
   if (!Number.isSafeInteger(limit) || limit < 0 || limit > 5000) throw new Error("Finding limit must be an integer between 0 and 5000.");
   // Read the context before any database is opened: a bad file changes nothing.
   const context = await loadContextFor(opts);
-  const choice = (name: string, value: string | undefined, allowed: readonly string[]): void => { if (value !== undefined && !allowed.includes(value)) throw new Error(`Unknown ${name} "${value}". Use one of: ${allowed.join(", ")}.`); };
-  choice("severity", opts.severity, ["critical", "high", "medium", "low", "info"]);
-  choice("status", opts.status, ["discovered", "verified", "confirmed", "scored", "reported", "fixed", "fixed-pending-merge", "false-positive"]);
-  choice("triage", opts.triage, ["new", "accepted", "suppressed"]);
-  choice("scope", opts.scope, ["in", "out", "all"]);
+  // "High", "open", "informational": case is ignored and common words are read as what they mean; anything else exits 2.
+  opts = normalizeFindingFilters(opts);
   let expiringDays: number | undefined;
   if (opts.expiring !== undefined) {
     expiringDays = Number(opts.expiring);
@@ -275,9 +273,10 @@ async function renderFindingsList(opts: FindingsListOptions): Promise<void> {
   }
   // The stored status of a lapsed acceptance is still "accepted", so "new" and "expiring" are decided here, on the effective status.
   const scopeWanted = (row: FindingRow): boolean => opts.scope === undefined || opts.scope === "all" || (opts.scope === "out") === (row.scope === "out-of-scope");
-  const wanted = (row: FindingRow): boolean => scopeWanted(row) && (!opts.rejected || findingRejection(row) !== undefined) && (!opts.triage || effectiveTriageStatus(row) === opts.triage) && (expiringDays === undefined || acceptanceExpiresWithin(row, expiringDays));
-  const filterLater = opts.rejected === true || opts.triage === "new" || expiringDays !== undefined || opts.scope === "in" || opts.scope === "out";
-  const filters = { scanId: opts.scan, severity: opts.severity, category: opts.category, status: opts.status, triageStatus: filterLater ? undefined : opts.triage };
+  const statusOpen = opts.status === OPEN_STATUS;
+  const wanted = (row: FindingRow): boolean => scopeWanted(row) && (!statusOpen || statusMatches(OPEN_STATUS, row.status)) && (!opts.rejected || findingRejection(row) !== undefined) && (!opts.triage || effectiveTriageStatus(row) === opts.triage) && (expiringDays === undefined || acceptanceExpiresWithin(row, expiringDays));
+  const filterLater = statusOpen || opts.rejected === true || opts.triage === "new" || expiringDays !== undefined || opts.scope === "in" || opts.scope === "out";
+  const filters = { scanId: opts.scan, severity: opts.severity, category: opts.category, status: statusOpen ? undefined : opts.status, triageStatus: filterLater ? undefined : opts.triage };
   const queryLimit = filterLater || context ? 5000 : limit;
   const rows: FindingRow[] = [];
   const groups: Array<{ fingerprint: string; latest: FindingRow; count: number; scans: number; similar?: number }> = [];
@@ -286,7 +285,7 @@ async function renderFindingsList(opts: FindingsListOptions): Promise<void> {
     const merged = await new FindingsService({ sharedDbPath: resolveOsecDbPath(), listPaths: listOsecRunDatabasePaths }).list();
     const selected = merged.families.filter(({ latest }) =>
       (!opts.severity || latest.severity === opts.severity) && (!opts.category || latest.category === opts.category)
-      && (!opts.status || latest.status === opts.status) && wanted(latest as FindingRow)).slice(0, context ? undefined : limit);
+      && statusMatches(opts.status, latest.status) && wanted(latest as FindingRow)).slice(0, context ? undefined : limit);
     for (const family of selected) groups.push({ fingerprint: family.key, latest: family.latest as FindingRow, count: family.count, scans: family.scanCount });
   } else {
     for (const dbPath of dbPaths) {
@@ -342,6 +341,25 @@ async function mutateTriage(
 ): Promise<void> {
   // Validate before opening a database: a bad flag changes nothing.
   const request = buildTriageRequest(triageStatus, flags);
+  // On a server replica's host the finding may be another replica's: read the shared record's copy and make the
+  // decision on the record, so every replica sees it. Without a copy yet, a write here would reach this host only.
+  const copy = haFindingsReadPath(dbPath);
+  if (copy) {
+    const reader = openFindingsToRead(copy);
+    let finding: FindingRow | undefined;
+    try { finding = resolveFindingByPrefix(reader.listFindings({ limit: 5000 }) as FindingRow[], id); } finally { reader.close(); }
+    if (!finding) throw new Error(`Finding '${id}' not found.`);
+    const found = finding;
+    const related = await editFinding(copy, found.id, db => {
+      db.updateFindingTriage(found.id, request.status, request.note, request.details);
+      return found.fingerprint ? (db.getRelatedFindings(found.fingerprint) as FindingRow[]).length : 1;
+    }, { family: true });
+    await recordSharedAudit(triageAuditEvent({ findingId: found.id, fingerprint: found.fingerprint ?? found.id, from: String(found.triageStatus ?? "new"), request }));
+    console.log(
+      `${chalk.green("Updated")} ${chalk.white(related.toString())} ${chalk.gray("findings in family")} ${chalk.gray(`fp:${shortFingerprint(found.fingerprint ?? found.id)}`)} ${chalk.gray(`→ ${triageStatus}${request.details.expiresAt ? ` until ${request.details.expiresAt.slice(0, 10)}` : ""}`)}`
+    );
+    return;
+  }
   refuseReplicaLocalWrite("Triage from the CLI", dbPath);
   const { db } = await openDatabaseHolding(id, dbPath);
   try {

@@ -1,141 +1,41 @@
 ---
 title: Reference deployment on AWS
-description: Run the console on one EC2 instance built from source, with usage metrics off, single sign-on and an audit trail, and tear it down again.
+description: Run a single-node console on EC2 with SSO, audit logs and usage metrics disabled.
 ---
 
 :::caution[Not run on AWS]
-The Terraform has not been applied, the image has not been built on EC2 and OIDC has not run against a real provider there. Try it in a scratch account. Backups and upgrades: [self-hosting](/self-hosting/).
+Use a scratch account. Only offline tests, `terraform validate` and `shellcheck` have run. For backups and upgrades, see [self-hosting](/self-hosting/).
 :::
 
-Single EC2 instance with a gp3 data volume at `/data`, an image built from a pinned release tag, Caddy HTTPS, OIDC sign-in and `DO_NOT_TRACK=1`. The only outbound calls are your model endpoint and identity provider. For a true air gap, firewall the network. See [Data flow](/data-flow/).
+One EC2 instance runs Compose, encrypted gp3 storage, Caddy HTTPS and OIDC. IMDSv2 only. SSH and telemetry default off. Firewall external traffic ([Data flow](/data-flow/)).
 
-Needs Terraform 1.6+, a DNS name, an OIDC client and a model (an in-network gateway or a provider key). Register this callback with your identity provider:
+All files are in [`deploy/terraform/ec2-reference`](https://github.com/0sec-labs/0security/tree/main/deploy/terraform/ec2-reference):
+
+| File | What it does |
+| --- | --- |
+| `main.tf`, `variables.tf`, `outputs.tf`, `versions.tf` | The instance, its security group, IAM role, encrypted volumes and SSM read access |
+| `cloud-init.sh.tftpl` | The start script. Terraform fills it in and the instance runs it once on first boot |
+| `terraform.tfvars.example` | Example inputs |
+| `teardown.sh` | Exports the audit log, runs `terraform destroy` and deletes the SSM parameters |
+
+Install Terraform 1.5+ and AWS CLI. Prepare DNS, a model endpoint and an OIDC client. Register this callback.
 
 ```text
 https://zero.example.com/api/team/auth/callback
 ```
 
-## Create the infrastructure
+## Pick a release
 
-Default VPC. Save as `main.tf`, then `terraform apply`.
+Set `release_tag` to a [release](https://github.com/0sec-labs/0security/releases) newer than v0.49.0. This deployment requires `0security.tgz`.
 
-```hcl
-variable "region" { default = "eu-central-1" }
-variable "domain" { description = "DNS name of the console, for example zero.example.com" }
-variable "admin_cidr" { description = "Your network, for SSH. Use 127.0.0.1/32 to close SSH and use SSM Session Manager." }
-variable "ingress_cidr" { description = "Networks allowed to reach HTTPS" }
-variable "release_tag" { description = "Release tag to build, for example v0.45.0" }
+`install_method` decides how the instance gets the console:
 
-provider "aws" { region = var.region }
-
-data "aws_vpc" "default" { default = true }
-
-data "aws_ssm_parameter" "ubuntu" {
-  name = "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
-}
-
-resource "aws_security_group" "zero" {
-  name   = "zero-reference"
-  vpc_id = data.aws_vpc.default.id
-
-  ingress {
-    from_port   = 443
-    to_port     = 443
-    protocol    = "tcp"
-    cidr_blocks = [var.ingress_cidr]
-  }
-  # Caddy needs port 80 to get a certificate.
-  ingress {
-    from_port   = 80
-    to_port     = 80
-    protocol    = "tcp"
-    cidr_blocks = [var.ingress_cidr]
-  }
-  ingress {
-    from_port   = 22
-    to_port     = 22
-    protocol    = "tcp"
-    cidr_blocks = [var.admin_cidr]
-  }
-  # The build needs the package mirrors, the GitHub clone and the container registries.
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-}
-
-resource "aws_iam_role" "zero" {
-  name = "zero-reference"
-  assume_role_policy = jsonencode({
-    Version   = "2012-10-17"
-    Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "ec2.amazonaws.com" } }]
-  })
-}
-
-resource "aws_iam_role_policy" "parameters" {
-  role = aws_iam_role.zero.id
-  policy = jsonencode({
-    Version   = "2012-10-17"
-    Statement = [{ Effect = "Allow", Action = ["ssm:GetParametersByPath", "ssm:GetParameter"], Resource = "arn:aws:ssm:*:*:parameter/zero/*" }]
-  })
-}
-
-resource "aws_iam_role_policy_attachment" "session_manager" {
-  role       = aws_iam_role.zero.name
-  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
-}
-
-resource "aws_iam_instance_profile" "zero" {
-  name = "zero-reference"
-  role = aws_iam_role.zero.name
-}
-
-resource "aws_instance" "zero" {
-  ami                         = data.aws_ssm_parameter.ubuntu.value
-  instance_type               = "t3.xlarge"
-  iam_instance_profile        = aws_iam_instance_profile.zero.name
-  vpc_security_group_ids      = [aws_security_group.zero.id]
-  user_data                   = templatefile("${path.module}/cloud-init.sh", { domain = var.domain, release_tag = var.release_tag, region = var.region })
-  user_data_replace_on_change = true
-
-  root_block_device {
-    volume_size = 30
-    volume_type = "gp3"
-    encrypted   = true
-  }
-
-  metadata_options {
-    http_tokens = "required"
-  }
-
-  tags = { Name = "zero-reference" }
-}
-
-resource "aws_ebs_volume" "data" {
-  availability_zone = aws_instance.zero.availability_zone
-  size              = 50
-  type              = "gp3"
-  encrypted         = true
-  tags              = { Name = "zero-reference-data" }
-}
-
-resource "aws_volume_attachment" "data" {
-  device_name = "/dev/sdf"
-  volume_id   = aws_ebs_volume.data.id
-  instance_id = aws_instance.zero.id
-}
-
-output "public_ip" { value = aws_instance.zero.public_ip }
-output "instance_id" { value = aws_instance.zero.id }
-```
-
-Point a DNS record at `public_ip`.
+- `source` builds locally from the tag without telemetry keys (default).
+- `image` pulls the published image `ghcr.io/0sec-labs/0security:<release_tag>`. To check its signature first, see [Verify the container image](/self-hosting/#verify-the-container-image).
 
 ## Store the secrets
 
-Create before the instance starts. Parameter names become environment variables. Use your provider's key variable ([Models](/models/)).
+Create them before the instance starts. Each parameter name under `/zero/` becomes an environment variable. Use your provider's key variable ([Models](/models/)).
 
 ```bash
 aws ssm put-parameter --name /zero/ZERO_ACCESS_TOKEN --type SecureString --value "$(openssl rand -base64 32)"
@@ -143,93 +43,54 @@ aws ssm put-parameter --name /zero/ZERO_TEAM_OIDC_SECRET --type SecureString --v
 aws ssm put-parameter --name /zero/OPENAI_API_KEY --type SecureString --value "<model key>"
 ```
 
-## Start the console on the instance
+The instance role can read only this path. To use another path, set `ssm_prefix`.
 
-Save as `cloud-init.sh` next to `main.tf`.
+## Create the infrastructure
 
 ```bash
-#!/bin/bash
-set -euo pipefail
-
-apt-get update
-apt-get install -y docker.io docker-compose-v2 git awscli
-
-# The data volume appears as /dev/nvme1n1 on Nitro instances.
-DEV=/dev/nvme1n1
-until [ -b "$DEV" ]; do sleep 2; done
-blkid "$DEV" || mkfs -t ext4 "$DEV"
-mkdir -p /data
-mount "$DEV" /data
-echo "$DEV /data ext4 defaults,nofail 0 2" >> /etc/fstab
-chown 1000:1000 /data
-chmod 700 /data
-
-mkdir -p /opt/zero && cd /opt/zero
-git clone --depth 1 --branch "${release_tag}" https://github.com/0sec-labs/0security.git src
-docker build -f src/deploy/docker/Dockerfile -t 0:local src
-cp src/deploy/compose/docker-compose.yml src/deploy/compose/docker-compose.data-disk.yml src/deploy/compose/Caddyfile .
-
-REGION="${region}"
-aws ssm get-parameters-by-path --region "$REGION" --path /zero/ --with-decryption \
-  --query "Parameters[*].[Name,Value]" --output text |
-  while read -r name value; do echo "$(basename "$name")=$value"; done > .env
-
-cat >> .env <<EOF
-ZERO_DOMAIN=${domain}
-ZERO_PUBLIC_URL=https://${domain}
-ZERO_ALLOWED_HOSTS=${domain}
-ZERO_DATA_DIR=/data
-DO_NOT_TRACK=1
-COMPOSE_FILE=docker-compose.yml:docker-compose.data-disk.yml:docker-compose.reference.yml
-EOF
-chmod 600 .env
-
-# Team file with OIDC. Replace the subject with your own after you read it from the identity provider.
-cat > /data/team.json <<EOF
-{
-  "workspace": { "id": "reference", "name": "Reference" },
-  "users": [{ "id": "owner", "name": "Owner", "role": "owner", "oidcSub": "REPLACE_WITH_PROVIDER_SUBJECT" }],
-  "oidc": {
-    "issuer": "https://identity.example.com",
-    "clientId": "REPLACE_WITH_CLIENT_ID",
-    "clientSecretEnv": "ZERO_TEAM_OIDC_SECRET",
-    "redirectUri": "https://${domain}/api/team/auth/callback"
-  }
-}
-EOF
-chown 1000:1000 /data/team.json
-chmod 600 /data/team.json
-
-cat > docker-compose.reference.yml <<EOF
-services:
-  zero:
-    image: 0:local
-    pull_policy: never
-    command: ["--host", "0.0.0.0", "--server-mode", "--team-config", "/data/team.json"]
-EOF
-
-docker compose --profile proxy up -d
+cd deploy/terraform/ec2-reference
+cp terraform.tfvars.example terraform.tfvars   # set release_tag, domain, ingress_cidrs and the OIDC values
+terraform init
+terraform plan
+terraform apply
 ```
 
-Set the issuer, client ID and subject in `/data/team.json`, then `docker compose restart zero` in `/opt/zero`. Check:
+Set `subnet_id` or use the default VPC subnet. Point `domain` at `public_ip`. Allow port 80 for Caddy.
+
+Follow `/var/log/cloud-init-output.log`. Check these files after provisioning.
+
+| File | Contents |
+| --- | --- |
+| `/opt/zero/.env` (mode 600) | SSM parameters and `DO_NOT_TRACK=1` |
+| `/data/team.json` | Team settings from `oidc_issuer`, `oidc_client_id` and `owner_oidc_subject` |
+
+Missing OIDC settings leave placeholders in `/data/team.json`. Set issuer, client ID and subject via SSM Session Manager, then run `docker compose restart zero` in `/opt/zero`.
 
 ```bash
+aws ssm start-session --target "$(terraform output -raw instance_id)"
 curl -fsS http://127.0.0.1:48123/readyz
 ```
 
 ## Reach the console without DNS
 
-Close ports 80 and 443, leave `ZERO_PUBLIC_URL` unset and tunnel. OIDC needs the public URL, so only the access token works.
+Use the AWS CLI Session Manager plugin or SSH with `ssh_cidrs`. Add loopback names to `ZERO_ALLOWED_HOSTS` in `/opt/zero/.env` and run `docker compose up -d`.
 
 ```bash
-ssh -L 48123:127.0.0.1:48123 ubuntu@<public_ip>
+ZERO_ALLOWED_HOSTS=zero.example.com,localhost,127.0.0.1
 ```
 
-Open `http://127.0.0.1:48123`.
+Then forward the port:
+
+```bash
+aws ssm start-session --target "$(terraform output -raw instance_id)" \
+  --document-name AWS-StartPortForwardingSession --parameters portNumber=48123,localPortNumber=48123
+```
+
+Use the token at `http://127.0.0.1:48123`. OIDC requires the public URL.
 
 ## Verify
 
-Run from `/opt/zero`. Metrics off (the analytics log stays empty), then sign in and read the audit log:
+From `/opt/zero`, verify an empty analytics log and check sign-in events.
 
 ```bash
 docker compose exec zero printenv DO_NOT_TRACK
@@ -237,16 +98,24 @@ docker compose exec zero sh -c 'ls -l /data/.0/analytics-sent.log 2>/dev/null ||
 docker compose exec zero node /app/dist/0.js config audit-export --type access --since 1h
 ```
 
-`audit-export` needs the `audit-export` license feature. Without it, use the console's Audit log page. Events: `access.login` (`kind` `sso`) and `access.login_failed` (reason `not_a_member` or `verification_failed`). Neither records tokens or cookies. Forward them with [Send the audit log to a SIEM](/server-mode/#send-the-audit-log-to-a-siem).
+Without `audit-export`, use **Audit log** or `config audit-log`. Check `access.login` (`sso`) and `access.login_failed` (`not_a_member` or `verification_failed`). Tokens and cookies stay out of logs. See [Send the audit log to a SIEM](/server-mode/#send-the-audit-log-to-a-siem).
 
 ## Remove everything
 
-Deletes the data volume. Export first and copy `/data/audit-final.ndjson` off the instance:
+:::danger[Deletes the data volume]
+The teardown also deletes every SSM parameter under the configured prefix. Check the prefix before proceeding.
+:::
+
+Run the script from `deploy/terraform/ec2-reference`.
 
 ```bash
-docker compose exec zero node /app/dist/0.js config audit-export --since 365d -o /data/audit-final.ndjson
-terraform destroy
-aws ssm delete-parameters --names /zero/ZERO_ACCESS_TOKEN /zero/ZERO_TEAM_OIDC_SECRET /zero/OPENAI_API_KEY
+./teardown.sh --out ./final
 ```
 
-Remove the DNS record yourself.
+It does three things in order:
+
+1. SSM copies the audit log to `./final/audit-final-<instance id>.ndjson`. SHA-256 mismatches prevent deletion.
+2. It runs `terraform destroy`, which asks for confirmation unless you pass `--yes`.
+3. Delete all prefixed SSM parameters after confirmation unless `--yes`.
+
+Reruns skip completed steps. `--skip-export` omits the backup. Remove DNS manually.

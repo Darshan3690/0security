@@ -47,6 +47,12 @@ export interface ThreadTranscriptRecord {
   updatedAt: number;
 }
 
+/** A live Thread as `liveThreads` lists it. */
+export interface LiveThread extends ThreadLease {
+  /** Its stored transcript, or null before the first save. */
+  transcript: { revision: number; turnInFlight: boolean; deleted: boolean; updatedAt: number } | null;
+}
+
 export interface ThreadTranscriptChange { savedId: string; seq: number; revision: number; deleted: boolean }
 
 export class ThreadLeaseLostError extends Error {
@@ -154,6 +160,24 @@ export class SharedThreadStore {
     return row ? this.#lease(row, now) : null;
   }
 
+  /**
+   * Every live Thread on any replica (newest first, at most `limit`), with the revision and state of its transcript, so
+   * a replica can list the Threads the others run next to its own.
+   */
+  async liveThreads(limit = 500): Promise<LiveThread[]> {
+    const now = await this.#now(this.#db);
+    const rows = await this.#db.all(
+      `SELECT t.thread_id, t.saved_id, t.owner, t.owner_url, t.epoch, t.lease_expires_at, t.updated_at,
+              x.revision AS transcript_revision, x.turn_in_flight AS transcript_turn_in_flight, x.deleted AS transcript_deleted, x.updated_at AS transcript_updated_at
+         FROM zero_ha_threads t LEFT JOIN zero_ha_thread_transcripts x ON x.saved_id = t.saved_id
+        WHERE t.owner IS NOT NULL AND t.lease_expires_at > ? ORDER BY COALESCE(x.updated_at, t.updated_at) DESC, t.thread_id LIMIT ?`, [now, limit]);
+    return rows.map(row => ({
+      ...this.#lease(row, now),
+      transcript: row.transcript_revision === null || row.transcript_revision === undefined ? null
+        : { revision: num(row.transcript_revision), turnInFlight: num(row.transcript_turn_in_flight) === 1, deleted: num(row.transcript_deleted) === 1, updatedAt: num(row.transcript_updated_at) },
+    }));
+  }
+
   /** The live Thread bound to a saved transcript, if a replica holds one. */
   async liveForSaved(savedId: string): Promise<ThreadLease | null> {
     const now = await this.#now(this.#db);
@@ -173,7 +197,7 @@ export class SharedThreadStore {
     const size = Buffer.byteLength(input.body);
     const blobKey = this.#blobs && size > this.#inlineLimit ? this.#blobKey(input.savedId, digest) : null;
     if (blobKey) await this.#blobs!.put(blobKey, input.body);
-    const seen: { previousBlob: string | null } = { previousBlob: null };
+    const seen: { previousBlob: string | null; checked: boolean } = { previousBlob: null, checked: false };
     try {
       const result = await this.#db.transaction(async tx => {
         const now = await this.#now(tx);
@@ -185,6 +209,7 @@ export class SharedThreadStore {
         const seq = num((await tx.all("SELECT COALESCE(MAX(seq), 0) AS seq FROM zero_ha_thread_transcripts"))[0]?.seq) + 1;
         const revision = current ? num(current.revision) + 1 : 1;
         seen.previousBlob = current ? str(current.blob_key) : null;
+        seen.checked = true;
         const values = [revision, seq, blobKey ? null : input.body, blobKey, size, digest, input.turnInFlight ? 1 : 0, input.fence?.owner ?? null, now];
         if (current) await tx.run("UPDATE zero_ha_thread_transcripts SET revision = ?, seq = ?, body = ?, blob_key = ?, size = ?, digest = ?, turn_in_flight = ?, writer = ?, deleted = 0, updated_at = ? WHERE saved_id = ?", [...values, input.savedId]);
         else await tx.run("INSERT INTO zero_ha_thread_transcripts (revision, seq, body, blob_key, size, digest, turn_in_flight, writer, deleted, updated_at, saved_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)", [...values, input.savedId]);
@@ -194,7 +219,19 @@ export class SharedThreadStore {
       return result;
     } catch (error) {
       // A refused write leaves no blob behind unless the record already names it.
-      if (blobKey && seen.previousBlob !== blobKey) await this.#blobs!.delete(blobKey).catch(() => undefined);
+      if (blobKey) {
+        let referenced = seen.previousBlob === blobKey;
+        if (!referenced && !seen.checked) {
+          try {
+            const row = (await this.#db.all("SELECT blob_key FROM zero_ha_thread_transcripts WHERE saved_id = ?", [input.savedId]))[0];
+            referenced = str(row?.blob_key) === blobKey;
+          } catch {
+            // If we cannot confirm the blob is unreferenced, keep it rather than risk deleting a live transcript.
+            referenced = true;
+          }
+        }
+        if (!referenced) await this.#blobs!.delete(blobKey).catch(() => undefined);
+      }
       throw error;
     }
   }

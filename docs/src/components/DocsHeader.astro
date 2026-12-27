@@ -2,13 +2,12 @@
 import Search from 'virtual:starlight/components/Search';
 import SiteTitle from 'virtual:starlight/components/SiteTitle';
 import ThemeSelect from 'virtual:starlight/components/ThemeSelect';
-import { getSections } from './sections';
 import GitHubLink from './GitHubLink.astro';
 import { DEMO_URL } from './links';
+import { sectionLabelFor } from './sections';
 
-const { sidebar } = Astro.locals.starlightRoute;
-const { sections, active, tabbed } = getSections(sidebar);
-const rest = (external: boolean) => (external ? { target: '_blank', rel: 'noopener' } : {});
+const { entry, sidebar } = Astro.locals.starlightRoute;
+const section = entry.id === '' ? undefined : sectionLabelFor(sidebar);
 ---
 
 <div class="docs-header">
@@ -16,19 +15,19 @@ const rest = (external: boolean) => (external ? { target: '_blank', rel: 'noopen
     <SiteTitle />
     <a class="docs-brand-label" href="/">Docs</a>
   </div>
-  {tabbed && (
-    <nav class="docs-tabs" aria-label="Documentation sections">
-      {sections.map((section) => (
-        <a href={section.href} aria-current={section === active ? 'true' : undefined} {...rest(section.external)}>{section.label}</a>
-      ))}
-    </nav>
+  {section && (
+    <div class="docs-location">
+      <span>{section}</span>
+      <span aria-hidden="true">/</span>
+      <span>{entry.data.title}</span>
+    </div>
   )}
   <div class="docs-header-actions">
     <div class="docs-header-search"><Search /></div>
     <div class="docs-header-extra">
       <GitHubLink />
-      <a class="docs-button docs-button--secondary docs-button--sm" href={DEMO_URL}>Book a demo</a>
       <ThemeSelect />
     </div>
+    <a class="docs-button docs-button--demo" href={DEMO_URL}>Book a demo</a>
   </div>
 </div>

@@ -78,7 +78,7 @@ function runsInCi(env: NodeJS.ProcessEnv = process.env): boolean {
 }
 
 /** How this copy of 0 was installed. A fixed list: any other value is reported as "other". */
-export const INSTALL_METHODS = ["script", "npm", "docker", "source"] as const;
+export const INSTALL_METHODS = ["script", "bundle", "npm", "docker", "source"] as const;
 export const INSTALL_METHOD_ENV = "ZERO_INSTALL_METHOD";
 
 function finiteInstallMethod(value: unknown): string | undefined {
@@ -430,7 +430,7 @@ function cappedInt(value: unknown, max: number): number | undefined {
 }
 
 /** Finite error labels a lifecycle `error_exit` may carry. */
-const FINITE_EXIT_CATEGORIES: ReadonlySet<string> = new Set([...FINITE_ERROR_CATEGORIES, "crash", "other"]);
+const FINITE_EXIT_CATEGORIES: ReadonlySet<string> = new Set([...FINITE_ERROR_CATEGORIES, "crash", "usage", "other"]);
 
 type CountMap = Record<string, number>;
 
@@ -502,7 +502,7 @@ export interface AnalyticsPipelineOptions {
   surface?: AnalyticsSurface;
   /** Release channel label (finite, e.g. "beta" | "dev"); anything else becomes "unknown". */
   releaseChannel?: string;
-  /** How 0 was installed: "script" | "npm" | "docker" | "source". The ZERO_INSTALL_METHOD variable wins; anything else becomes "other". */
+  /** How 0 was installed: "script" | "bundle" | "npm" | "docker" | "source". The ZERO_INSTALL_METHOD variable wins; anything else becomes "other". */
   installMethod?: string;
   /**
    * Built-in tool names. Only these appear as `tool_counts` labels in PostHog

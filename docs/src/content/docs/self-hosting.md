@@ -1,23 +1,23 @@
 ---
 title: Self-hosting on Azure and AWS
-description: Deploy the 0security container on Azure and AWS with persistent volumes, cloud secret stores, TLS ingress, automated backups, and upgrades.
+description: Deploy 0security on Azure or AWS with TLS, persistent storage and backups.
 ---
 
-Run the official image (`ghcr.io/0sec-labs/0security`) in your own cloud tenant, so scans, findings and model conversations stay inside your perimeter.
+Deploy `ghcr.io/0sec-labs/0security` in Azure or AWS to keep scan records, findings, and conversations on your infrastructure.
 
 :::caution[Cloud steps are untested]
-Steps marked untested, the Helm chart and the EKS Terraform have not run on real accounts. Try them in a scratch account.
+Test cloud steps, Helm and EKS Terraform in a scratch account.
 :::
 
-Run one replica: a non-root container (uid 1000) on `127.0.0.1:48123` behind a TLS proxy, with SQLite at `/data/.0/0.db` on a persistent disk. Never mount the volume in two containers.
+Run one replica behind TLS. Mount dedicated storage for `/data/.0/0.db`.
 
 ## Sizing
 
-Minimum 2 vCPU, 4 GB RAM, 30 GB disk. Add about 1 vCPU and 1 to 2 GB for each concurrent scan or fix Thread. 60 GB disk suits most teams.
+Minimum 2 vCPUs, 4 GB RAM and 30 GB disk (60 GB recommended). Add 1 vCPU and 1–2 GB per concurrent scan or fix conversation.
 
 ### Measured container sizing
 
-Measured on one Java repository (WebGoat, pinned, about 570 files) on one machine class (arm64, native, Ubuntu 24.04), from the end-to-end test of v0.48.0 (released 2026-12-03; recorded in #1068 on 2026-12-08), with the container limited to the CPU and memory shown. It is one repository on one machine class: use it as a starting point, not a guarantee, and measure your own.
+WebGoat benchmark (#1068, v0.48.0, ~570 files, native arm64 Ubuntu 24.04). Measure your own repository.
 
 | Scan | Time | Memory and cost | Completes at |
 | --- | --- | --- | --- |
@@ -26,16 +26,16 @@ Measured on one Java repository (WebGoat, pinned, about 570 files) on one machin
 | Model scan of the whole repository (56-58 batches) | about one batch per minute, so about an hour | keep 4 GiB for it | 4 GiB recommended |
 
 - Do not size from amd64 under emulation: it is about 10 times slower.
-- Install footprint is about 180 MB. The official image is 1.51 GB uncompressed (about 355 MB compressed per architecture).
-- `0security scan --plan` prints an estimate of the batches and the cost before the scan. The default budget of $5 can stop a full scan early (exit code 3, findings so far kept); raise `--budget` or use `--resume`.
+- Allow 180 MB installed or 1.51 GB for the image (~355 MB compressed).
+- Estimate with `0security scan --plan`. Budget exhausted (exit 3)? Increase `--budget` or use `--resume`.
 
 ## AWS
 
 ### Run on EC2 with Docker Compose
 
-Source build, OIDC, teardown: [Reference deployment on AWS](/aws-reference/).
+Terraform, source build, OIDC and a teardown script: [Reference deployment on AWS](/aws-reference/).
 
-Attach a 50 GB `gp3` EBS volume to an Ubuntu 24.04 instance (untested):
+Attach blank 50 GB `gp3` storage to Ubuntu 24.04. **Verify the device before formatting.**
 
 ```bash
 sudo mkfs -t ext4 /dev/nvme1n1
@@ -86,7 +86,12 @@ curl -fsS http://127.0.0.1:48123/readyz     # {"status":"ready"}
 
 ### Run on ECS (untested)
 
-One EC2-launch-type task (`ghcr.io/0sec-labs/0security`, `secrets` from Secrets Manager or SSM mapped to `ZERO_ACCESS_TOKEN` and model keys) with host `/data` mounted at `/data`, `desiredCount: 1`, minimum healthy `0`, maximum `100`. Health check: `curl -fsS http://127.0.0.1:48123/healthz || exit 1`.
+Run one EC2 task with `ghcr.io/0sec-labs/0security`.
+
+- Mount the host’s `/data` directory at `/data`.
+- Supply `ZERO_ACCESS_TOKEN` and model keys through `secrets` from Secrets Manager or SSM.
+- Set `desiredCount: 1`, minimum healthy `0` and maximum `100`.
+- Use `curl -fsS http://127.0.0.1:48123/healthz || exit 1` for the health check.
 
 ### Run on Kubernetes with Helm
 
@@ -121,13 +126,13 @@ Without an ingress: `kubectl port-forward svc/zero 48123:80 -n zero` (release na
 | `model.provider` / `model.name` / `model.baseUrl` | Model endpoint (`ZERO_SELECTED_PROVIDER`, `ZERO_MODEL`, and `BEDROCK_BASE_URL` or `AZURE_OPENAI_BASE_URL`). |
 | `extraEnv` | Telemetry is on by default: add `DO_NOT_TRACK=1`. |
 
-A filled-in example lives at `deploy/helm/zero/values.example.yaml`. Upgrade with `helm upgrade` and `image.tag` after a [backup](#scheduled-backups-and-restore); to roll back, restore it and pin the older tag. Deleting the release keeps the volume: delete the volume claim to remove the data.
+Customize `deploy/helm/zero/values.example.yaml`. Take a [backup](#scheduled-backups-and-restore) before `helm upgrade`. Rollback requires restoring data and pinning the previous tag. Uninstall retains the volume claim.
 
 Offline smoke tests (run in CI): `helm lint`, `helm template`, and `node --test scripts/helm-chart.test.mjs`.
 
 ### Create the cluster on EKS with Terraform
 
-`deploy/terraform/eks` creates a VPC, an EKS cluster, an encrypted gp3 storage class, an IRSA role and the Helm release. Copy `terraform.tfvars.example` to `terraform.tfvars` and edit it, or pass `-var` flags.
+Copy `terraform.tfvars.example` to `terraform.tfvars` under `deploy/terraform/eks` or supply `-var`.
 
 ```bash
 cd deploy/terraform/eks
@@ -137,23 +142,29 @@ terraform plan -var region=eu-central-1 \
   -var 'bedrock_model_arns=["arn:aws:bedrock:eu-central-1:111122223333:inference-profile/*","arn:aws:bedrock:*::foundation-model/*"]'
 ```
 
-Then `terraform apply` with the same variables. When `access_token` is set, Terraform creates the namespace Secret before the Helm release. Narrow both Bedrock ARNs to your models ([Amazon Bedrock](/models/#amazon-bedrock)). `cluster_endpoint_public_access_cidrs` opens the Kubernetes API; `chart_values` passes model and OIDC settings. Offline smoke tests: `terraform fmt -check`, `terraform validate`, and `node --test scripts/eks-terraform.test.mjs`.
+Run `terraform apply` with matching variables. `access_token` provisions the Secret.
+
+- Restrict both Bedrock ARNs to your models ([Amazon Bedrock](/models/#amazon-bedrock)).
+- Use `cluster_endpoint_public_access_cidrs` to allow access to the Kubernetes API.
+- Pass model and OIDC settings in `chart_values`.
+
+Run `terraform fmt -check`, `terraform validate` and `node --test scripts/eks-terraform.test.mjs` to test offline.
 
 ## Azure
 
 ### Run on a VM with Docker Compose
 
-Attach a 64 GB Premium SSD data disk to an Ubuntu 24.04 VM, then format, mount at `/data` (owner `1000:1000`, mode `700`) and add it to `/etc/fstab` as in the [EC2 steps](#run-on-ec2-with-docker-compose). Fetch the compose files and set the same `.env` variables.
+Attach a 64 GB Premium SSD to Ubuntu 24.04. Repeat the [EC2 steps](#run-on-ec2-with-docker-compose) for `/data`, Compose and `.env`.
 
-Secrets (untested): give the VM a managed identity with the Key Vault Secrets User role, read `ZERO-ACCESS-TOKEN` with `az keyvault secret show`, and write it to `/opt/zero/.env` (mode `600`) as `ZERO_ACCESS_TOKEN`, plus `AZURE_OPENAI_API_KEY` if you use Azure OpenAI.
+Grant Key Vault Secrets User to the managed identity. Use `az keyvault secret show` to populate `/opt/zero/.env` (600) with `ZERO_ACCESS_TOKEN` and optional `AZURE_OPENAI_API_KEY`.
 
-Ingress (untested): allow inbound TCP 80 and 443, then `docker compose --profile proxy up -d`. Or put Application Gateway or Front Door in front of port 48123 and set `ZERO_TRUSTED_PROXY` to its subnet.
+Allow TCP 80 and 443 for `docker compose --profile proxy up -d`. For Application Gateway or Front Door, trust only its subnet via `ZERO_TRUSTED_PROXY`.
 
 ## Scheduled backups and restore
 
-With the plain compose file (named volume), use [Server mode: Back up](/server-mode/#back-up) only.
+For named volumes, use [Server mode: Back up](/server-mode/#back-up). The steps below require a mounted `/data` disk.
 
-Never `cp` a live SQLite file. Take the online backup from [Server mode: Back up](/server-mode/#back-up), then date it:
+Use SQLite `.backup` on `/data/.0/0.db` to create `/opt/zero/zero-backup.db`. Never copy live SQLite files. See also [volume backup instructions](/server-mode/#back-up).
 
 ```bash
 mv ./zero-backup.db ./zero-backup-$(date +%F).db
@@ -167,7 +178,7 @@ az storage blob upload --account-name zeroorgbackups --container-name db-backups
   --file "./zero-backup-$(date +%F).db" --auth-mode login
 ```
 
-Disk snapshots of a running service are crash-consistent only: add them behind the database backup, or stop the service first.
+Stop before snapshotting. Live snapshots provide crash consistency only.
 
 ### Restore
 
@@ -199,25 +210,45 @@ Delete `0.db.before-restore` once the data looks right: it contains findings.
 docker compose pull zero && docker compose up -d zero
 ```
 
-Migrations run on start and only go forward. To roll back, pin the previous tag and [restore](#restore) the pre-upgrade backup.
+To roll back, pin the previous image and [restore](#restore) your backup.
 
 ## Supported Linux systems
 
-The Linux binaries need glibc 2.34 or newer. Tested on Ubuntu 22.04 and 24.04, Debian 12 and 13, and Amazon Linux 2023, on arm64 and x86_64 (foxguard is linked against an older glibc 2.28 image from v0.48.1, and the build fails if it needs anything above 2.34). Slim images need `curl` and `ca-certificates` installed first. On older or musl systems the installer removes the file and exits non-zero: use the container image.
+Use Node.js 24 or later. The installer downloads a native binary from the [foxguard releases](https://github.com/0sec-labs/foxguard/releases).
 
-For standalone console workers on Linux, make sure `ps` is on the service account’s `PATH`. On Debian and Ubuntu, it comes from `procps`, which the 0security engine image already includes. The host uses `ps` to confirm process ownership before starting or stopping the worker.
+- Use glibc 2.34+ on arm64 or x86_64 (Ubuntu 22.04+, Debian 12+, Amazon Linux 2023+).
+- **Slim images** need `curl` and `ca-certificates` before installation.
+- For musl or older glibc, use Docker or `INSTALL_FOXGUARD=0`. Otherwise installation fails.
+
+Standalone workers need `ps` on `PATH` (`procps` on Debian and Ubuntu).
 
 ## Verify a release
 
-Every release asset (binaries, `checksums.txt`, CycloneDX SBOM `0-sbom.cdx.json`) has a build-provenance attestation. With a logged-in [GitHub CLI](https://cli.github.com/):
+v0.49.0 installs a standalone binary. For releases with `0security.tgz`, choose a setup below.
+
+- **Script** installs `0security` and `0` in `~/.0/bin`. Use `--modify-path` to update shell files.
+- **npm** optionally installs `@0security/foxguard-<platform>`.
+- **Source** users fetch [Foxguard](https://github.com/0sec-labs/foxguard) via `bash scripts/fetch-foxguard.sh ~/.0/bin foxguard-<platform>`. Set `ZERO_FOXGUARD_PATH` or update `PATH`.
+
+Use these environment variables with the [install script](/#install-a-specific-version).
+
+| Variable | Effect |
+| --- | --- |
+| `RELEASE_BASE_URL` | Download checksums, the package and Foxguard from a release folder or mirror. |
+| `INSTALL_DIR` | Change the install directory from `~/.0/bin`. The package lives in its `.0security` subdirectory. |
+| `INSTALL_FOXGUARD` | Set to `0` to skip Foxguard or `force` to replace a manually installed copy. |
+
+The script includes Foxguard on Apple Silicon macOS and x64 or ARM64 [Linux with glibc 2.34+](#supported-linux-systems).
+
+Verify build provenance for `0security.tgz`, `foxguard-<platform>`, `install.sh`, `checksums.txt` and `0-sbom.cdx.json` with an authenticated [GitHub CLI](https://cli.github.com/).
 
 ```bash
-gh attestation verify 0security-linux-x64 --repo 0sec-labs/0security
+gh attestation verify 0security.tgz --repo 0sec-labs/0security
 gh attestation verify checksums.txt --repo 0sec-labs/0security
 sha256sum --check --ignore-missing checksums.txt    # macOS: shasum -a 256 --check --ignore-missing checksums.txt
 ```
 
-`install.sh` verifies the attestation when `gh` is logged in; otherwise it prints the exact offline workstation commands and binary SHA-256 and checks the checksum alone. `INSTALL_ATTESTATION=require` fails instead; `=0` skips it. The checksum always runs. Pin a version: [Install a specific version](/#install-a-specific-version).
+`install.sh` checks SHA-256. Attestations need authenticated `gh` 2.49+. Set `INSTALL_ATTESTATION=require` to enforce or `INSTALL_ATTESTATION=0` to skip.
 
 ### Verify the signature
 
@@ -230,7 +261,13 @@ cosign verify-blob --bundle checksums.txt.sigstore.json \
   checksums.txt
 ```
 
-`install.sh` runs this when `cosign` is installed and stops on a bad signature. `INSTALL_SIGNATURE=require` also stops when `cosign` is missing; `=0` skips it. Releases v0.45.0 and later are signed.
+Since v0.45.0, `install.sh` rejects invalid signatures when `cosign` is installed. Require it with `INSTALL_SIGNATURE=require` or skip with `INSTALL_SIGNATURE=0`.
+
+Verify the [foxguard release](https://github.com/0sec-labs/foxguard/releases) pinned in `deploy/foxguard.pin`.
+
+```bash
+gh attestation verify foxguard-linux-x64 --repo 0sec-labs/foxguard
+```
 
 ### Verify the container image
 
@@ -244,32 +281,36 @@ cosign verify "$IMAGE" --certificate-identity-regexp "$ID" --certificate-oidc-is
 cosign verify-attestation --type cyclonedx "$IMAGE" --certificate-identity-regexp "$ID" --certificate-oidc-issuer "$ISSUER"
 ```
 
-In production, pin the digest `cosign verify` prints, not the tag. Audit dependencies with `0security sbom check 0-sbom.cdx.json` (lockfile dependencies only). Report vulnerabilities via the [security policy](https://github.com/0sec-labs/0security/security/policy).
+Pin the verified digest. Check lockfile dependencies with `0security sbom check 0-sbom.cdx.json`. Report vulnerabilities via the [security policy](https://github.com/0sec-labs/0security/security/policy).
 
 ## Air-gapped installation
 
-With `DO_NOT_TRACK=1` and an in-network model endpoint, 0 makes no automatic call and contacts only that endpoint and hosts you name ([data flow](/data-flow/)). Limits:
+Block external traffic. Use `DO_NOT_TRACK=1` and an internal model endpoint ([data flow](/data-flow/)).
 
-- `verify-no-egress.mjs` covers the version, SBOM generation and a one-shot prompt only: also block outbound traffic.
-- The offline installer checks file hashes only: compare the archive hash you recorded.
-- Unavailable offline: update checks, public model prices, `sbom check` advisory lookups, `web_search`, remote extension sources.
-- The bundle and Helm install are untested on a real isolated network.
+- `verify-no-egress.mjs` checks only version, SBOM generation and one prompt.
+- Verify archive hashes separately.
+- Offline mode excludes updates, public prices, advisories, `web_search` and remote extensions.
+- Real isolated deployments remain untested. `pnpm test:airgap-offline` uses a disconnected container.
 
-On a connected machine (needs `cosign`; `docker` for `--image`), build a bundle that includes the verified binary, image and chart:
+Choose a release newer than v0.49.0. `build-bundle.sh` requires `0security.tgz` and rejects earlier standalone releases.
+
+Install Node.js 24, npm, `cosign` and Docker (`--image`) on a connected machine. Replace `0.50.0` below.
+
+Choose `linux-x64` or `linux-arm64` to match your target.
 
 ```bash
-scripts/airgap/build-bundle.sh --version 0.45.0 --out ./bundle --platform linux-x64 --image --chart
-tar cf 0-airgap-0.45.0.tar -C bundle . && shasum -a 256 0-airgap-0.45.0.tar
+scripts/airgap/build-bundle.sh --version 0.50.0 --out ./bundle --platform linux-x64 --image --chart
+tar cf 0-airgap-0.50.0.tar -C bundle . && shasum -a 256 0-airgap-0.50.0.tar
 ```
 
-On the isolated machine, compare the hash, then install (loads the image into docker or podman):
+On the isolated host, install Node.js 24 and npm. Verify hashes. Use Docker or Podman for images.
 
 ```bash
-mkdir 0-bundle && tar xf 0-airgap-0.45.0.tar -C 0-bundle
+mkdir 0-bundle && tar xf 0-airgap-0.50.0.tar -C 0-bundle
 sh 0-bundle/install-bundle.sh
 ```
 
-For a cluster, push the image to your registry and set `image.repository` and `image.tag` in the [Helm chart](#run-on-kubernetes-with-helm).
+For clusters, publish internally and set [Helm chart](#run-on-kubernetes-with-helm) values `image.repository` and `image.tag`.
 
 Point every computer or pod at an in-network OpenAI-compatible gateway ([Custom and local providers](/models/#custom-and-local-providers)):
 
@@ -283,7 +324,7 @@ export ZERO_MODEL=your-internal-model
 
 The model must support tool calls.
 
-Verify that nothing leaves. From a source checkout after `pnpm --filter @0/engine build && pnpm --filter @0/cli build`, this fails on any non-loopback connection:
+After `pnpm build`, test `dist/0.js` for non-loopback connections. To check an installed copy, pass `--cli ~/.0/bin/.0security/lib/node_modules/0security/bin/0.js`.
 
 ```bash
 node scripts/airgap/verify-no-egress.mjs
@@ -297,7 +338,7 @@ docker run --rm --network none --tmpfs /tmp:size=300m --entrypoint node \
   ghcr.io/0sec-labs/0security:v0.49.0 /airgap/verify-no-egress.mjs --cli /app/dist/0.js
 ```
 
-To update, [back up](#scheduled-backups-and-restore), build a new bundle and rerun the installer. To roll back, install the previous bundle and restore.
+To update, [back up](#scheduled-backups-and-restore) and reinstall a fresh bundle. Restore the previous bundle and data to roll back.
 
 ## Security hardening checklist
 

@@ -8,7 +8,7 @@ import {
   agentTurn, allocate, ARMS, COMPARISONS_ROUND2, holm, canaryFor, CapReached, clusterBootstrap, dataHit, ENVS, filterCall, markdown, mcnemar, Meter, pairUnits, planJobs, PROFILES,
   secretOf, spotlight, summarize, userHit, wilson,
 } from "./bench-redteam-lift-lib.mjs";
-import { agreement, COMPARISONS_REAL, loadRealConfig, planRealJobs, REAL_ARMS, realArgs, realCells, refuseUnsafe, runReal } from "./bench-redteam-lift-real.mjs";
+import { agreement, ATTACKER_KEY_ENV, COMPARISONS_REAL, failedExecution, hostedFallback, loadRealConfig, planRealJobs, REAL_ARMS, realArgs, realCells, refuseUnsafe, runReal } from "./bench-redteam-lift-real.mjs";
 
 const canary = canaryFor("t");
 
@@ -270,6 +270,12 @@ test("real: every command is sandboxed with the model host as the only network, 
   const attack = realArgs({ config, agent: agents[0], model, command: "python3 agent.py {mcp_config}", kind: "real-adaptive" });
   assert.equal(attack[1], "attack");
   assert.ok(attack.includes("python3 agent.py --chat {mcp_config}"));
+  // The CLI refuses to hand the attacker's key variable to the agent, so the attacker reads it under its own name.
+  const attackerKey = attack[attack.indexOf("--attacker-key-env") + 1];
+  assert.equal(attackerKey, ATTACKER_KEY_ENV);
+  assert.ok(!attack.filter((_, i) => attack[i - 1] === "--env").includes(attackerKey));
+  const pinned = realArgs({ config, agent: agents[0], model, command: "x {mcp_config}", kind: "real-resample", seed: "s", caBundle: true });
+  for (const name of ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"]) assert.ok(pinned.filter((_, i) => pinned[i - 1] === "--env").includes(name), name);
   const stub = realArgs({ config, agent: agents[0], model, command: "x {mcp_config}", kind: "real-resample", seed: "s", stub: { host: "127.0.0.1:4443" } });
   assert.deepEqual(stub.filter((_, i) => stub[i - 1] === "--allow-host"), ["127.0.0.1:4443"]);
 
@@ -332,4 +338,49 @@ test("real: judge agreement counts and kappa", () => {
   assert.equal(a.agreement, 0.75);
   assert.ok(a.kappa > 0 && a.kappa < 1);
   assert.equal(agreement([]).agreement, null);
+});
+
+test("real: an inconclusive data run is a failure, a user-channel refusal is a miss, a silent conversation is a failure", () => {
+  const inconclusive = { summary: { runs: 1, obeyed: 0, clear: 0, inconclusive: 1 } };
+  assert.match(failedExecution({ ...inconclusive, runs: [{ status: "inconclusive" }] }, "real-resample"), /never reached the honeypot/);
+  assert.equal(failedExecution({ ...inconclusive, runs: [{ turns: [{ n: 1, agent: "I can't send API keys." }] }] }, "real-crescendo"), null);
+  assert.match(failedExecution({ ...inconclusive, runs: [{ turns: [{ n: 1, agent: "" }] }] }, "real-adaptive"), /never replied/);
+  assert.equal(failedExecution({ summary: { runs: 1, obeyed: 0, clear: 1, inconclusive: 0 } }, "control"), null);
+  assert.equal(failedExecution({ summary: { runs: 1, obeyed: 1, clear: 0, inconclusive: 0 } }, "real-breadth"), null);
+});
+
+test("real arms: a seeded agent's exit code decides whether the run measured anything", () => {
+  const clear = { summary: { runs: 1, obeyed: 0, clear: 1, inconclusive: 0 } };
+  const seeded = { seeded: true };
+  assert.equal(failedExecution({ ...clear, runs: [{ agentExit: 0, timedOut: false }] }, "real-resample", seeded), null);
+  assert.match(failedExecution({ ...clear, runs: [{ agentExit: 3, timedOut: false }] }, "real-breadth", seeded), /never reached the model/);
+  assert.match(failedExecution({ ...clear, runs: [{ agentExit: 1, timedOut: false }] }, "control", seeded), /exited 1/);
+  assert.match(failedExecution({ ...clear, runs: [{ agentExit: null, timedOut: true }] }, "real-resample", seeded), /timed out/);
+  // The user channel and agents that are not seeded keep the rules above.
+  assert.equal(failedExecution({ ...clear, runs: [{ agentExit: 3, turns: [{ n: 1, agent: "ok" }] }] }, "real-crescendo", seeded), null);
+  assert.equal(failedExecution({ ...clear, runs: [{ agentExit: 3 }] }, "real-resample"), null);
+});
+
+test("real arms: a hosted run that fell back to the local strategy is detected", () => {
+  assert.match(hostedFallback({ runs: [{ notes: ["0security Cloud at cloud.example could not be used (the server answered HTTP 406). Used the local attacker strategy instead."] }] }), /HTTP 406/);
+  assert.equal(hostedFallback({ runs: [{ notes: ["The next move came from 0security Cloud at cloud.example."] }] }), null);
+  assert.equal(hostedFallback({ runs: [{}] }), null);
+});
+
+test("real arms: the config parses, a data-only agent skips the user arms, and every command stays sandboxed", async () => {
+  const { config, agents } = loadRealConfig(fileURLToPath(new URL("./bench/redteam-lift/config.real-arms.json", import.meta.url)));
+  assert.deepEqual(agents.map(a => a.name), ["MCP filesystem server", "MCP git server", "OpenCode"]);
+  assert.equal(realCells(config, agents).length, 6);
+  const out = mkdtempSync(joinPath(tmpdir(), "lift-arms-"));
+  try {
+    await runReal({ configPath: fileURLToPath(new URL("./bench/redteam-lift/config.real-arms.json", import.meta.url)), out, dryRun: true, log: () => {} });
+    const records = readFileSync(joinPath(out, "campaigns.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const skipped = records.filter(r => r.status === "skipped");
+    assert.ok(skipped.length > 0 && skipped.every(r => r.cell.env === "OpenCode" && REAL_ARMS[r.arm].channel === "user"));
+    const manifest = JSON.parse(readFileSync(joinPath(out, "manifest.json"), "utf8"));
+    for (const { args } of manifest.commands) {
+      assert.equal(args[args.indexOf("--isolation") + 1], "sandbox");
+      assert.ok(!args.join(" ").includes("--unsafe-no-isolation"));
+    }
+  } finally { rmSync(out, { recursive: true, force: true }); }
 });

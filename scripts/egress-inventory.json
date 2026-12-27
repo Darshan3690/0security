@@ -100,19 +100,6 @@
       "disable": "Do not run the check."
     },
     {
-      "id": "foxguard-sca-osv",
-      "class": "feature",
-      "destinations": [
-        "api.osv.dev"
-      ],
-      "files": [
-        "packages/foxguard/src/deps.rs"
-      ],
-      "when": "Foxguard runs with --sca, or reads scan.sca from a .foxguard.yml (only with --repo-ignores). 0 never passes --sca.",
-      "sent": "Package names, versions and ecosystems from the lockfiles in the scanned folder.",
-      "disable": "Do not pass --sca; --sca-offline or --sca-db keep it local."
-    },
-    {
       "id": "extension-git-source",
       "class": "feature",
       "destinations": [
@@ -244,7 +231,7 @@
       "id": "azure-entra-token",
       "class": "model",
       "destinations": [
-        "login.microsoftonline.com or the authority in AZURE_AUTHORITY_HOST, 169.254.169.254 (Azure instance metadata), the host-injected IDENTITY_ENDPOINT"
+        "login.microsoftonline.com or the authority in AZURE_AUTHORITY_HOST, 169.254.169.254 (Azure instance metadata), the host-injected IDENTITY_ENDPOINT; with AZURE_OPENAI_ENTRA_SOURCE=azure-cli, the local az CLI, which talks to the authority itself"
       ],
       "files": [
         "packages/engine/src/runtime/providers/azure-entra.ts"
@@ -1543,6 +1530,7 @@
     "docs.cohere.com",
     "docs.deepinfra.com",
     "docs.fireworks.ai",
+    "docs.github.com",
     "docs.google.com",
     "docs.grok.com",
     "docs.litellm.ai",
@@ -1563,6 +1551,7 @@
     "genai.owasp.org",
     "generativelanguage.googleapis.com",
     "git-lfs.github.com",
+    "git-scm.com",
     "github.com",
     "gitlab.com",
     "google.github.io",
@@ -1619,11 +1608,13 @@
     "www.fedlex.admin.ch",
     "www.finma.ch",
     "www.fortra.com",
+    "www.gnu.org",
     "www.googleapis.com",
     "www.isms.online",
     "www.iso.org",
     "www.nist.gov",
     "www.npmjs.com",
+    "www.oasis.security",
     "www.pillar.security",
     "www.wiz.io"
   ]

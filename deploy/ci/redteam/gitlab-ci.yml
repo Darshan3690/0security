@@ -1,4 +1,5 @@
 # Gate merge requests on `0security redteam evals` and `redteam run --config`, and show the results in GitLab's test report.
+# Reference only: eval JUnit and history are not supported by the pinned v0.49.0 CLI.
 # Offline: ZERO_OFFLINE keeps hosted generation off, so the jobs talk only to the endpoints your redteam.yaml names, through CI/CD variables you set (masked, protected). Nothing goes to 0security.
 # Exit codes of both commands: 0 clear, 1 below the threshold or the agent obeyed, 2 inconclusive. The job fails on 1 and on 2.
 # On a merge request each job writes a markdown summary, and redteam-comment posts both as one note that it updates on every push.
@@ -18,7 +19,7 @@ variables:
 
 redteam-evals:
   stage: redteam
-  image: node:22
+  image: node:24
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH # Saves the run history that merge requests compare against.
@@ -47,7 +48,7 @@ redteam-evals:
 redteam-agent:
   # The agent runs in this job with no sandbox: use a runner you can throw away and a test key.
   stage: redteam
-  image: node:22
+  image: node:24
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID
   cache:
@@ -73,7 +74,7 @@ redteam-agent:
 
 redteam-comment:
   stage: report
-  image: node:22
+  image: node:24
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID
       when: always

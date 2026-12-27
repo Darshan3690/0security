@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from zeroverse import dataset, fleet
+from zeroverse.bugclasses import BUG_CLASSES
 from zeroverse.fleet import FleetMember, ReferenceShape
 from zeroverse.ingest import Triage, triage
 
@@ -94,6 +95,38 @@ def test_detect_variants_flags_cmdi_sink_not_literal() -> None:
     funcs = {c.function for c in cands}
     assert "vuln" in funcs
     assert "safe" not in funcs
+
+
+def test_detect_variants_runs_toctou_lens() -> None:
+    # toctou is a registered bug class, so seed_from_archetype accepts it; the
+    # fleet must then have its lens rather than KeyError on the lookup.
+    seed = fleet.seed_from_archetype("toctou")
+    member = _member({
+        "racy": 'void racy(char *p){ if (access(p, 2) == 0) { fopen(p, "w"); } }',
+        "safe": "void safe(char *p){ int fd = open(p, 1); fstat(fd, &st); }",
+    })
+    cands = fleet.detect_variants(seed, member)
+    assert {c.function for c in cands} == {"racy"}
+    assert cands[0].detector == "lens:toctou"
+
+
+def test_detect_variants_runs_loop_oob_lens() -> None:
+    seed = fleet.seed_from_archetype("loop-oob")
+    member = _member({
+        "vuln": "void vuln(void){ char b[64]; int n = atoi(getenv(\"N\")); int i; "
+                "for (i = 0; i < n; i++) { b[i] = 0; } }",
+        "safe": "void safe(void){ char b[64]; int i; "
+                "for (i = 0; i < 64; i++) { b[i] = 0; } }",
+    })
+    cands = fleet.detect_variants(seed, member)
+    assert {c.function for c in cands} == {"vuln"}
+    assert cands[0].detector == "lens:loop-oob"
+
+
+def test_every_bug_class_has_a_fleet_lens() -> None:
+    # seed_from_archetype accepts any registered class, so a class missing from
+    # the fleet table only shows up as a KeyError during a sweep.
+    assert set(fleet._LENS_BY_CLASS) == {bc.id for bc in BUG_CLASSES}
 
 
 def test_detect_variants_ranks_by_reference_similarity() -> None:

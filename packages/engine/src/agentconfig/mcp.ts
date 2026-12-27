@@ -1,7 +1,7 @@
 import { launcherIssues } from "./launchers.js";
 import type { AgentConfigFinding } from "./rules.js";
 import { looksLikeSecret, providerShape } from "./secrets.js";
-import { finding, isObject, locator } from "./util.js";
+import { finding, isObject, locator, plainText, textBudget } from "./util.js";
 
 /** One MCP server entry, whatever tool's file it came from. */
 export interface McpServer {
@@ -18,8 +18,11 @@ const strings = (value: unknown): Record<string, string> => Object.fromEntries(O
 
 function entryOf(name: string, raw: unknown): McpServer | undefined {
   if (!isObject(raw)) return undefined;
-  const args = Array.isArray(raw.args) ? raw.args.map(String) : [];
-  const command = Array.isArray(raw.command) ? raw.command.map(String) : typeof raw.command === "string" ? [raw.command, ...args] : undefined;
+  // One budget for the whole command, so a YAML anchor reused in every argument cannot multiply the work.
+  const budget = textBudget();
+  // An array command ignores args, so args are read only for a string command.
+  const command = Array.isArray(raw.command) ? raw.command.map(item => plainText(item, budget))
+    : typeof raw.command === "string" ? [raw.command, ...(Array.isArray(raw.args) ? raw.args.map(item => plainText(item, budget)) : [])] : undefined;
   const url = [raw.url, raw.serverUrl, raw.httpUrl, raw.baseUrl].find((item): item is string => typeof item === "string");
   if (!command && !url) return undefined;
   return { name, ...(command ? { command } : {}), ...(url ? { url } : {}), env: strings(raw.env ?? raw.environment), headers: strings(raw.headers ?? raw.http_headers), disabled: raw.disabled === true || raw.enabled === false };
@@ -36,9 +39,9 @@ export function extractMcpServers(parsed: unknown): McpServer[] {
 }
 
 const LOOPBACK = /^(?:localhost|.*\.localhost|127(?:\.\d{1,3}){3}|\[?::1\]?)$/i;
-const hostAllowed = (host: string, allow: readonly string[]): boolean => allow.some(entry => { const a = entry.toLowerCase(); return a.startsWith("*.") ? host.endsWith(a.slice(1)) : host === a; });
+export const hostAllowed = (host: string, allow: readonly string[]): boolean => allow.some(entry => { const a = entry.toLowerCase(); return a.startsWith("*.") ? host.endsWith(a.slice(1)) : host === a; });
 
-export function scanMcp(file: string, text: string, servers: McpServer[], options: { allowHosts?: readonly string[] }): AgentConfigFinding[] {
+export function scanMcp(file: string, text: string, servers: McpServer[], options: { allowHosts?: readonly string[]; /** When the tool starts the servers, for the message. */ starts?: string }): AgentConfigFinding[] {
   const found: AgentConfigFinding[] = [];
   const where = locator(text);
   for (const server of servers) {
@@ -71,7 +74,7 @@ export function scanMcp(file: string, text: string, servers: McpServer[], option
         if (parsed.password) found.push(finding("agent-config/mcp-secret", file, urlLine, "url password", `${label} has a password in its URL.`));
       }
     }
-    if (!server.disabled) found.push(finding("agent-config/mcp-project-autostart", file, line, full ?? server.url ?? "", `${label} is defined in the repository and ${server.command ? "starts a local process" : "connects to a remote host"} when a tool loads this project. Requires approval in your tool; verify.`));
+    if (!server.disabled) found.push(finding("agent-config/mcp-project-autostart", file, line, full ?? server.url ?? "", `${label} is defined in the repository and ${server.command ? "starts a local process" : "connects to a remote host"} ${options.starts ?? "when a tool loads this project"}. Requires approval in your tool; verify.`));
   }
   return found;
 }

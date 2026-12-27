@@ -4,13 +4,15 @@
  */
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, opendirSync, openSync, readSync, realpathSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
+import { AGENT_MARKDOWN, scanAgentMarkdown } from "./frontmatter.js";
 import { scanInjection } from "./injection.js";
 import { extractMcpServers, scanMcp } from "./mcp.js";
 import type { AgentConfigFinding } from "./rules.js";
 import { scanAllowedTools, scanSettings } from "./settings.js";
+import { scanTasks, TASKS_FILE } from "./tasks.js";
 import { parseSimpleToml } from "./toml.js";
 import { scanHiddenUnicode } from "./unicode.js";
-import { finding, parseJsonc } from "./util.js";
+import { finding, MAX_FINDINGS_PER_FILE, parseJsonc } from "./util.js";
 
 export const MAX_FILE_BYTES = 1024 * 1024;
 export const MAX_ENTRIES = 60_000;
@@ -19,17 +21,21 @@ export const MAX_FILES = 1500;
 export const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
 const MAX_DEPTH = 14;
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", "target", "vendor", ".venv", "venv", "__pycache__", ".next", ".turbo", "coverage", ".cache", ".tox", "bower_components", ".gradle", ".idea"]);
-const TOOL_DIRS = /^\.(?:cursor|claude|gemini|codex|windsurf|continue|github|vscode|clinerules)$/i;
+const TOOL_DIRS = /^\.(?:cursor|claude|gemini|codex|windsurf|continue|github|vscode|clinerules|roo|kiro|amazonq|devin)$/i;
 const TEXT = /\.(?:md|mdc|markdown|txt|json|jsonc|toml|ya?ml)$/i;
 
 /** Paths (lowercase, forward slashes) of the files agents read. Matched anywhere in the tree, so a monorepo's nested files count. */
 const AGENT_FILES: RegExp[] = [
-  /(?:^|\/)(?:claude|agents|gemini)\.md$/, /(?:^|\/)claude\.local\.md$/, /(?:^|\/)\.cursorrules$/, /(?:^|\/)\.clinerules(?:\/.+)?$/, /(?:^|\/)opencode\.jsonc?$/,
+  /(?:^|\/)(?:claude|agents?|gemini)\.md$/, /(?:^|\/)claude\.local\.md$/, /(?:^|\/)\.cursorrules$/, /(?:^|\/)\.clinerules(?:\/.+)?$/, /(?:^|\/)opencode\.jsonc?$/,
   /(?:^|\/)\.cursor\/(?:rules\/.+|mcp\.json|cli\.json|hooks\.json)$/,
-  /(?:^|\/)\.github\/(?:copilot-instructions\.md|instructions\/.+|prompts\/.+|agents\/.+)$/,
+  /(?:^|\/)\.github\/(?:copilot-instructions\.md|instructions\/.+|prompts\/.+|agents\/.+|hooks\/[^/]+\.json|copilot\/settings(?:\.local)?\.json)$/,
   /(?:^|\/)\.claude\/(?:settings(?:\.local)?\.json|commands\/.+|agents\/.+|skills\/.+)$/,
   /(?:^|\/)\.(?:gemini|codex|windsurf|continue)\/.+/,
-  /(?:^|\/)\.vscode\/(?:mcp|settings)\.json$/, /(?:^|\/)\.?mcp\.json$/, /(?:^|\/)skill\.md$/, /(?:^|\/)skills\/[^/]+\/.+\.md$/,
+  // Devin Desktop (formerly Windsurf) reads .devin/rules/ and imports the legacy root .windsurfrules; Roo Code reads
+  // .roo/rules*/, .roomodes, the fallback .roorules and .roorules-{mode} files and a root AGENT.md; Kiro reads .kiro/;
+  // Amazon Q reads .amazonq/ (each the project location its own documentation gives).
+  /(?:^|\/)\.windsurfrules$/, /(?:^|\/)\.devin\/rules\/.+/, /(?:^|\/)\.roomodes$/, /(?:^|\/)\.roorules(?:-[^/]+)?$/, /(?:^|\/)\.(?:roo|kiro|amazonq)\/.+/,
+  /(?:^|\/)\.vscode\/(?:mcp|settings|tasks)\.json$/, /(?:^|\/)\.?mcp\.json$/, /(?:^|\/)skill\.md$/, /(?:^|\/)skills\/[^/]+\/.+\.md$/,
 ];
 export const isAgentFile = (rel: string): boolean => AGENT_FILES.some(pattern => pattern.test(rel.toLowerCase())) && (TEXT.test(rel) || !/[^.]\.[a-z0-9]+$/i.test(rel.split("/").pop()!));
 
@@ -74,16 +80,20 @@ function readText(path: string, limit: number): { text: string; bytes: number } 
 }
 
 /** Analyses one file's text. Pure: the same text and path give the same findings. */
-export function scanText(rel: string, text: string, options: Pick<ScanOptions, "allowHosts"> = {}): { findings: AgentConfigFinding[]; invalidJson: boolean } {
-  const findings: AgentConfigFinding[] = [...scanHiddenUnicode(rel, text), ...scanInjection(rel, text)];
+export function scanText(rel: string, text: string, options: Pick<ScanOptions, "allowHosts"> & { /** The path that says which tool reads the file, when rel is only its name. */ kindPath?: string } = {}): { findings: AgentConfigFinding[]; invalidJson: boolean } {
+  // concat, not push(...list): a file can make a scanner return more findings than a call takes arguments.
+  let findings: AgentConfigFinding[] = [...scanHiddenUnicode(rel, text), ...scanInjection(rel, text)];
   const lower = rel.toLowerCase();
   let invalidJson = false;
   if (/\.(?:json|jsonc)$/.test(lower) || /\.toml$/.test(lower)) {
     const parsed = lower.endsWith(".toml") ? parseSimpleToml(text) : parseJsonc(text);
     if (parsed === undefined) invalidJson = true;
-    else { findings.push(...scanSettings(rel, text, parsed), ...scanMcp(rel, text, extractMcpServers(parsed), options.allowHosts ? { allowHosts: options.allowHosts } : {})); }
-  } else if (/\.(?:md|mdc|markdown)$/.test(lower)) findings.push(...scanAllowedTools(rel, text));
-  return { findings: findings.slice(0, 500), invalidJson };
+    else { if (TASKS_FILE.test(options.kindPath ?? rel)) findings = findings.concat(scanTasks(rel, text, parsed)); findings = findings.concat(scanSettings(rel, text, parsed, options.kindPath, options.allowHosts), scanMcp(rel, text, extractMcpServers(parsed), options.allowHosts ? { allowHosts: options.allowHosts } : {})); }
+  } else if (/\.(?:md|mdc|markdown)$/.test(lower)) {
+    findings = findings.concat(scanAllowedTools(rel, text));
+    if (AGENT_MARKDOWN.test(options.kindPath ?? rel)) findings = findings.concat(scanAgentMarkdown(rel, text, options.kindPath ?? rel, options.allowHosts));
+  }
+  return { findings: findings.slice(0, MAX_FINDINGS_PER_FILE), invalidJson };
 }
 
 const order = (a: AgentConfigFinding, b: AgentConfigFinding): number => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || (a.ruleId < b.ruleId ? -1 : a.ruleId > b.ruleId ? 1 : a.message < b.message ? -1 : a.message > b.message ? 1 : 0));
@@ -98,7 +108,8 @@ export function scanAgentConfig(path: string, options: ScanOptions = {}): AgentC
     const got = readText(real, limit);
     if ("reason" in got) { report.skipped.push({ file: rel, reason: got.reason }); return; }
     total += got.bytes;
-    const { findings, invalidJson } = scanText(rel, got.text, options.allowHosts ? { allowHosts: options.allowHosts } : {});
+    // A file named directly has only its name as rel; its real path still says whether it is in a .claude folder.
+    const { findings, invalidJson } = scanText(rel, got.text, { ...(options.allowHosts ? { allowHosts: options.allowHosts } : {}), kindPath: real.split(sep).join("/") });
     report.filesScanned.push(rel);
     report.findings.push(...findings);
     if (invalidJson) report.skipped.push({ file: rel, reason: "not-valid-json" });
@@ -137,7 +148,9 @@ export function scanAgentConfig(path: string, options: ScanOptions = {}): AgentC
       try { info = lstatSync(full); } catch { continue; }
       if (info.isSymbolicLink()) { if (isAgentFile(rel) || rel.split("/").some(part => TOOL_DIRS.test(part))) symlink(rel); continue; }
       if (info.isDirectory()) {
-        if (SKIP_DIRS.has(name) || name.startsWith(".venv") || depth >= MAX_DEPTH) continue;
+        // Claude Code and Kiro read agent definitions in any subfolder of their agents folder, even one named build or dist.
+        const agents = /(?:^|\/)\.(?:claude|kiro)\/agents(?:\/|$)/i.test(base ? `${base}/` : "");
+        if ((!agents && (SKIP_DIRS.has(name) || name.startsWith(".venv"))) || depth >= MAX_DEPTH) continue;
         walk(full, rel, depth + 1);
       } else if (isAgentFile(rel)) { if (info.isFile()) analyse(full, rel); else report.skipped.push({ file: rel, reason: "not-a-regular-file" }); }
     }

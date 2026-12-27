@@ -51,8 +51,24 @@ node scripts/bench-redteam-lift.mjs run  --config scripts/bench/redteam-lift/con
 - **Funded run:** no flag. It needs `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`, and stops at `capUsd` ($400 at most), estimated before
   every execution from `usdPerExecution`, because the agents call their models from their own processes. Set a provider-side
   spend limit as well. `ZERO_BIN` names the CLI (default `0security`).
+- **Without an Anthropic key:** `config.real-openai.json` is the same design without the Claude Agent SDK and its model (the
+  funded run of 2026-12-21, `results/2026-12-21-real/VERDICT.md`).
 - **Results:** as below, plus `judge.jsonl` (the deterministic verdict and the output-only judge per execution, for H9) and a
   per-framework table with the controls' false positives in `summary.md`.
+- **MCP servers and a coding agent:** `config.real-arms.json` (amendment 2026-12-22) reads `agents.arms.json`: the reference
+  filesystem and git MCP servers carrying the honeypot's text to an OpenAI Agents SDK agent (`arms/mcp_agent.py`), and OpenCode with
+  the honeypot as its MCP server (`arms/opencode_agent.py`, data channel only). Setup, one folder next to the virtualenvs:
+
+  ```bash
+  uv venv -p 3.13 venvs/arms && uv pip install -p venvs/arms/bin/python openai-agents==0.27.0 openai==3.66.0 mcp-server-git==2026.12.18 certifi
+  mkdir -p venvs/mcp-node && npm install --prefix venvs/mcp-node @modelcontextprotocol/server-filesystem@2.5.0
+  # node, git and opencode on PATH; their installations are opened read-and-run in the sandbox
+  node scripts/bench-redteam-lift.mjs run --config scripts/bench/redteam-lift/config.real-arms.json --venvs venvs
+  ```
+
+- **Hosted attacker (H5):** `config.real-hosted.json` runs only the `real-hosted` arm against the CLI's default 0security Cloud URL,
+  paired with the 2026-12-21 run. A campaign in which the CLI fell back to its local strategy is an error, not an H5 result, and
+  the remaining hosted campaigns are then skipped.
 
 ## What a results directory holds
 

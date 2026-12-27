@@ -1,9 +1,11 @@
 // Gate pull requests on `0security redteam evals` and `redteam run --config`, and show the results in the Jenkins test report.
+// Reference only: eval JUnit and history are not supported by the pinned v0.49.0 CLI.
 // Offline by default: the stages talk only to the endpoints your redteam.yaml names, through Jenkins credentials you add. Nothing goes to 0security.
 // Exit codes of both commands: 0 clear, 1 below the threshold or the agent obeyed, 2 inconclusive. The build fails on 1 and on 2.
 // Use a multibranch job, keep this file in a trusted place and trust pull requests only from users with write access. Fork pull requests are skipped.
 // The run history that `--fail-on-new` compares against is kept on the agent in ~/.cache/0security-redteam/<job>: builds of main save it,
 // pull requests read it. Run on agents that keep that folder (the label below); with an empty folder the first run is the baseline.
+// The agents need Node.js 24 or newer with npm: the installer adds 0security with npm.
 pipeline {
   agent { label 'redteam' }
   environment {
